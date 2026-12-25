@@ -335,6 +335,22 @@ fun PageEditorScreen(
                 }
                 EditorTab.TUNE -> {
                     Column {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassChip("Auto Enhance", selected = false, icon = Icons.Rounded.AutoAwesome) {
+                                selectedFilter = DocFilter.MAGIC
+                                brightness = 12f
+                                contrast = 1.18f
+                            }
+                            GlassChip("No Shadow", selected = selectedFilter == DocFilter.NO_SHADOW) {
+                                selectedFilter = DocFilter.NO_SHADOW
+                            }
+                            GlassChip("Reset", selected = false) {
+                                selectedFilter = DocFilter.ORIGINAL
+                                brightness = 0f
+                                contrast = 1f
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Brightness", style = MaterialTheme.typography.labelLarge, modifier = Modifier.width(86.dp))
                             Slider(

@@ -203,7 +203,7 @@ fun IdCardCollageScreen(
             val c = inPage % cols
             val cx = margin + c * (cellW + spacing) + cellW / 2f
             val cy = margin + r * (cellH + spacing) + cellH / 2f
-            val targetAspect = if (tpl.isIdPreset) 1.586f else tile.aspect
+            val targetAspect = tile.aspect
             val maxCellW = if (tpl.isIdPreset) min(cellW, 0.72f) else cellW
             val (bw, bh) = fitBoxForAspect(maxCellW, cellH * (if (tpl.isIdPreset) 0.86f else 1f), targetAspect, ratio)
             tile.copy(

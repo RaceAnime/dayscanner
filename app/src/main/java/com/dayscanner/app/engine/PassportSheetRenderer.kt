@@ -20,11 +20,11 @@ enum class PassportPaper(val id: String, val label: String, val widthMm: Float, 
 }
 
 enum class PassportPreset(val id: String, val label: String, val widthMm: Float, val heightMm: Float) {
-    INDIA_PASSPORT("in_pp", "India Passport (35×45)", 35f, 45f),
+    INDIA_PASSPORT("in_pp", "India (35×45)", 35f, 45f),
     US_VISA("us_visa", "US / Visa (51×51)", 50.8f, 50.8f),
-    PAN_CARD("pan", "PAN Card (25×35)", 25f, 35f),
+    PAN_CARD("pan", "PAN (25×35)", 25f, 35f),
     STAMP("stamp", "Stamp (20×25)", 20f, 25f),
-    UK_EU("eu_pp", "UK / EU (35×45)", 35f, 45f),
+    CHINA("cn_pp", "China (33×48)", 33f, 48f),
     CUSTOM("custom", "Custom", 35f, 45f)
 }
 
@@ -44,13 +44,18 @@ data class PassportPhotoItem(
     val cutoutPath: String? = null,
     val useCutout: Boolean = false,
     val bgColor: Int = Color.WHITE,
+    val autoEnhance: Boolean = false,
     val brightness: Float = 0f,
+    val contrast: Float = 1f,
     val saturation: Float = 1f,
+    val warmth: Float = 0f,
+    val sharpness: Float = 0f,
     val zoom: Float = 1.0f,
     val panX: Float = 0f,       // normalized -0.5..0.5
     val panY: Float = 0f,       // normalized -0.5..0.5
     val rotationDeg: Int = 0,
     val straightenDeg: Float = 0f,
+    val presetId: String = PassportPreset.INDIA_PASSPORT.id,
     val widthMm: Float = 35f,
     val heightMm: Float = 45f,
     val copies: Int = 6
@@ -197,23 +202,45 @@ object PassportSheetRenderer {
     }
 
     /**
-     * Renders a single processed passport photo bitmap cropped precisely to (wMm : hMm)
-     * with user zoom, pan, rotation, straighten tilt, cutout BG, brightness & saturation.
+     * Renders a single processed passport photo bitmap cropped precisely to (targetW x targetH)
+     * with exact aspect ratio preserved — ZERO stretching ever!
      */
-    fun renderCroppedPortrait(item: PassportPhotoItem, targetW: Int, targetH: Int): Bitmap? {
-        val srcPath = if (item.useCutout && item.cutoutPath != null) item.cutoutPath else item.originalPath
-        val raw = ImageProcessor.decodeSampled(srcPath, max(targetW, targetH).coerceAtLeast(1000)) ?: return null
-        val toned = BgRemover.composeWithBgAndTone(raw, item.bgColor, item.brightness, item.saturation)
+    fun renderCroppedPortrait(
+        item: PassportPhotoItem,
+        targetW: Int,
+        targetH: Int,
+        showOriginalOnly: Boolean = false
+    ): Bitmap? {
+        val safeW = targetW.coerceAtLeast(16)
+        val safeH = targetH.coerceAtLeast(16)
+        val srcPath = if (!showOriginalOnly && item.useCutout && item.cutoutPath != null) item.cutoutPath else item.originalPath
+        val decodeMax = max(safeW, safeH).coerceIn(480, 2200)
+        val raw = ImageProcessor.decodeSampled(srcPath, decodeMax) ?: return null
+        val toned = if (showOriginalOnly) {
+            raw
+        } else {
+            BgRemover.composeEnhanced(
+                src = raw,
+                bgColor = item.bgColor,
+                autoEnhance = item.autoEnhance,
+                brightness = item.brightness,
+                contrast = item.contrast,
+                saturation = item.saturation,
+                warmth = item.warmth,
+                sharpness = item.sharpness
+            )
+        }
         if (toned != raw) raw.recycle()
 
-        val out = Bitmap.createBitmap(targetW.coerceAtLeast(100), targetH.coerceAtLeast(100), Bitmap.Config.ARGB_8888)
+        val out = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        canvas.drawColor(if (item.bgColor == Color.TRANSPARENT) Color.WHITE else item.bgColor)
+        val bgFill = if (showOriginalOnly) Color.WHITE else if (item.bgColor == Color.TRANSPARENT) Color.WHITE else item.bgColor
+        canvas.drawColor(bgFill)
 
         val totalRot = item.rotationDeg + item.straightenDeg
         val effectiveW = if (item.rotationDeg % 180 != 0) toned.height else toned.width
         val effectiveH = if (item.rotationDeg % 180 != 0) toned.width else toned.height
-        val baseScale = max(targetW.toFloat() / effectiveW, targetH.toFloat() / effectiveH)
+        val baseScale = max(safeW.toFloat() / effectiveW, safeH.toFloat() / effectiveH)
         val finalScale = baseScale * item.zoom.coerceIn(0.6f, 3.0f)
 
         val matrix = Matrix().apply {
@@ -221,8 +248,8 @@ object PassportSheetRenderer {
             postRotate(totalRot)
             postScale(finalScale, finalScale)
             postTranslate(
-                targetW / 2f + item.panX * targetW,
-                targetH / 2f + item.panY * targetH
+                safeW / 2f + item.panX * safeW,
+                safeH / 2f + item.panY * safeH
             )
         }
         canvas.drawBitmap(toned, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
@@ -232,6 +259,8 @@ object PassportSheetRenderer {
 
     /**
      * Renders all sheet pages at true 300 DPI (or lower [dpiScale] for fast UI preview).
+     * Fixes the square-clamping bug: cached portrait dimensions ALWAYS preserve exact
+     * widthMm : heightMm aspect ratio so photos never stretch or get cut off!
      */
     fun renderSheetPages(
         items: List<PassportPhotoItem>,
@@ -239,16 +268,20 @@ object PassportSheetRenderer {
         dpiScale: Float = 1.0f
     ): List<Bitmap> {
         val pxPerMm = PX_PER_MM_300DPI * dpiScale
-        val pw = (opts.paper.widthMm * pxPerMm).roundToInt().coerceAtLeast(200)
-        val ph = (opts.paper.heightMm * pxPerMm).roundToInt().coerceAtLeast(200)
+        val pw = (opts.paper.widthMm * pxPerMm).roundToInt().coerceAtLeast(240)
+        val ph = (opts.paper.heightMm * pxPerMm).roundToInt().coerceAtLeast(240)
         val laidOut = layoutPages(items, opts)
         if (laidOut.isEmpty()) return emptyList()
 
-        // Cache cropped portrait per item id for instant multi-copy rendering
+        // Cache portrait matching EXACT widthMm:heightMm ratio (never coerce independently!)
         val portraitCache = mutableMapOf<String, Bitmap>()
         items.forEach { it ->
-            val tw = (it.widthMm * pxPerMm).roundToInt().coerceAtLeast(180)
-            val th = (it.heightMm * pxPerMm).roundToInt().coerceAtLeast(180)
+            val rawW = (it.widthMm * pxPerMm).roundToInt().coerceAtLeast(1)
+            val rawH = (it.heightMm * pxPerMm).roundToInt().coerceAtLeast(1)
+            val minSide = min(rawW, rawH)
+            val mult = if (minSide < 180) 180f / minSide else 1f
+            val tw = (rawW * mult).roundToInt().coerceAtLeast(40)
+            val th = (rawH * mult).roundToInt().coerceAtLeast(40)
             renderCroppedPortrait(it, tw, th)?.let { bmp -> portraitCache[it.id] = bmp }
         }
 
