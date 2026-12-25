@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForwardIos
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Close
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MergeType
@@ -78,6 +80,7 @@ import com.dayscanner.app.data.ScanDocument
 import com.dayscanner.app.data.SortOrder
 import com.dayscanner.app.ui.AppRoute
 import com.dayscanner.app.ui.MainUiState
+import com.dayscanner.app.ui.components.FormatBadge
 import com.dayscanner.app.ui.components.GlassCard
 import com.dayscanner.app.ui.components.GlassChip
 import com.dayscanner.app.ui.components.GlassIconButton
@@ -326,7 +329,60 @@ fun HomeScreen(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // Universal File Hub glass banner
+        GlassCard(
+            shape = RoundedCornerShape(20.dp),
+            strong = true,
+            elevation = 6.dp,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+            onClick = { onNavigate(AppRoute.FileHub) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(
+                            Brush.linearGradient(listOf(Color(0xFF0EA5E9), DayColors.CyanPrimary))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = Color.White, modifier = Modifier.size(21.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Universal File Hub",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        FormatBadge("DOCX", Color(0xFF2563EB))
+                        FormatBadge("XLSX", Color(0xFF059669))
+                        FormatBadge("PPTX", Color(0xFFEA580C))
+                        FormatBadge("SVG", Color(0xFF0D9488))
+                        FormatBadge("CSV", Color(0xFF10B981))
+                        FormatBadge("TXT", Color(0xFF4F46E5))
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    Icons.AutoMirrored.Rounded.ArrowForwardIos,
+                    contentDescription = "Open File Hub",
+                    tint = DayColors.CyanPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         // Folder chips
         Row(

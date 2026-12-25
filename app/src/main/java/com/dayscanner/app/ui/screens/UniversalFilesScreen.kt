@@ -1,0 +1,698 @@
+package com.dayscanner.app.ui.screens
+
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.TextSnippet
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dayscanner.app.engine.FileFormatKind
+import com.dayscanner.app.engine.ParsedFilePreview
+import com.dayscanner.app.engine.ParsedSheet
+import com.dayscanner.app.ui.components.CyanGradientButton
+import com.dayscanner.app.ui.components.FormatBadge
+import com.dayscanner.app.ui.components.GlassCard
+import com.dayscanner.app.ui.components.GlassChip
+import com.dayscanner.app.ui.components.GlassIconButton
+import com.dayscanner.app.ui.theme.DayColors
+import java.io.File
+
+private val ALL_SUPPORTED_MIMES = arrayOf(
+    "image/svg+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/pdf",
+    "text/csv",
+    "text/tab-separated-values",
+    "text/plain",
+    "text/markdown",
+    "application/json",
+    "application/octet-stream",
+    "*/*"
+)
+
+@Composable
+fun UniversalFilesScreen(
+    preview: ParsedFilePreview?,
+    onBack: () -> Unit,
+    onOpenUri: (Uri) -> Unit,
+    onImportPdf: (Uri) -> Unit,
+    onClearPreview: () -> Unit,
+    onConvertToDoc: (ParsedFilePreview) -> Unit,
+    onExportPdf: (ParsedFilePreview) -> Unit,
+    onExportSvgPng: (ParsedFilePreview, Boolean) -> Unit,
+    onExportSheetCsv: (ParsedSheet, String) -> Unit,
+    onSaveText: (String, String) -> Unit,
+    onShareText: (String) -> Unit
+) {
+    val openAnyLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { onOpenUri(it) } }
+
+    val openPdfLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { onImportPdf(it) } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+    ) {
+        Spacer(Modifier.height(14.dp))
+
+        // Top header
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            GlassIconButton(
+                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "Back",
+                onClick = {
+                    if (preview != null) onClearPreview() else onBack()
+                }
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    if (preview != null) preview.fileName else "Universal File Hub",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    preview?.summary ?: "Word · Excel · PowerPoint · SVG · CSV · TXT · PDF",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = DayColors.InkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (preview != null) {
+                GlassIconButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "Close file",
+                    onClick = onClearPreview
+                )
+            } else {
+                GlassIconButton(
+                    icon = Icons.Rounded.FolderOpen,
+                    contentDescription = "Open any file",
+                    tint = DayColors.CyanPrimary,
+                    onClick = { openAnyLauncher.launch(ALL_SUPPORTED_MIMES) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        AnimatedContent(
+            targetState = preview,
+            transitionSpec = {
+                (fadeIn() + slideInVertically { it / 16 }) togetherWith
+                    (fadeOut() + slideOutVertically { -it / 16 })
+            },
+            label = "fileHubSwap",
+            modifier = Modifier.weight(1f)
+        ) { active ->
+            if (active == null) {
+                FileHubPickerView(
+                    onOpenAny = { openAnyLauncher.launch(ALL_SUPPORTED_MIMES) },
+                    onPickWord = {
+                        openAnyLauncher.launch(
+                            arrayOf(
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                "application/octet-stream",
+                                "*/*"
+                            )
+                        )
+                    },
+                    onPickExcel = {
+                        openAnyLauncher.launch(
+                            arrayOf(
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                "text/csv",
+                                "text/tab-separated-values",
+                                "application/octet-stream",
+                                "*/*"
+                            )
+                        )
+                    },
+                    onPickPpt = {
+                        openAnyLauncher.launch(
+                            arrayOf(
+                                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                "application/octet-stream",
+                                "*/*"
+                            )
+                        )
+                    },
+                    onPickSvg = { openAnyLauncher.launch(arrayOf("image/svg+xml", "*/*")) },
+                    onPickText = { openAnyLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
+                    onPickPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) }
+                )
+            } else {
+                FilePreviewContent(
+                    preview = active,
+                    onConvertToDoc = { onConvertToDoc(active) },
+                    onExportPdf = { onExportPdf(active) },
+                    onExportSvgPng = { transparent -> onExportSvgPng(active, transparent) },
+                    onExportSheetCsv = { sheet ->
+                        onExportSheetCsv(sheet, active.fileName.substringBeforeLast('.'))
+                    },
+                    onSaveText = { onSaveText(active.fileName.substringBeforeLast('.'), active.plainText) },
+                    onShareText = { onShareText(active.plainText) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileHubPickerView(
+    onOpenAny: () -> Unit,
+    onPickWord: () -> Unit,
+    onPickExcel: () -> Unit,
+    onPickPpt: () -> Unit,
+    onPickSvg: () -> Unit,
+    onPickText: () -> Unit,
+    onPickPdf: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Hero banner
+        GlassCard(
+            shape = RoundedCornerShape(26.dp),
+            strong = true,
+            elevation = 10.dp,
+            contentPadding = PaddingValues(18.dp),
+            onClick = onOpenAny,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(
+                            Brush.linearGradient(listOf(DayColors.CyanBright, DayColors.CyanPrimary))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(28.dp))
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Open Any Document",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontSize = 18.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "Preview, convert to crisp PDF, import as editable pages, or export transparent vectors — 100% offline.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = DayColors.InkMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        CyanGradientButton(
+            text = "Browse & Open File",
+            icon = Icons.Rounded.FolderOpen,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onOpenAny
+        )
+
+        Spacer(Modifier.height(2.dp))
+        Text(
+            "Supported Formats",
+            style = MaterialTheme.typography.titleMedium,
+            color = DayColors.DeepTeal,
+            modifier = Modifier.padding(start = 4.dp)
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            FormatHubTile(
+                icon = Icons.Rounded.Description,
+                title = "Word Doc",
+                ext = "DOCX",
+                subtitle = "Read, paginate to A4 PDF & import",
+                accent = Color(0xFF2563EB),
+                modifier = Modifier.weight(1f),
+                onClick = onPickWord
+            )
+            FormatHubTile(
+                icon = Icons.Rounded.TableChart,
+                title = "Excel & CSV",
+                ext = "XLSX · CSV",
+                subtitle = "Multi-sheet grid, PDF & CSV export",
+                accent = Color(0xFF059669),
+                modifier = Modifier.weight(1f),
+                onClick = onPickExcel
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            FormatHubTile(
+                icon = Icons.Rounded.Slideshow,
+                title = "PowerPoint",
+                ext = "PPTX",
+                subtitle = "16:9 slides, images & text extract",
+                accent = Color(0xFFEA580C),
+                modifier = Modifier.weight(1f),
+                onClick = onPickPpt
+            )
+            FormatHubTile(
+                icon = Icons.Rounded.Image,
+                title = "Vector SVG",
+                ext = "SVG",
+                subtitle = "Ultra-crisp PNG, transparent & PDF",
+                accent = Color(0xFF0D9488),
+                modifier = Modifier.weight(1f),
+                onClick = onPickSvg
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            FormatHubTile(
+                icon = Icons.Rounded.TextSnippet,
+                title = "Text & Notes",
+                ext = "TXT · MD · JSON",
+                subtitle = "Format cleanly to printable A4",
+                accent = Color(0xFF4F46E5),
+                modifier = Modifier.weight(1f),
+                onClick = onPickText
+            )
+            FormatHubTile(
+                icon = Icons.Rounded.PictureAsPdf,
+                title = "PDF to Pages",
+                ext = "PDF",
+                subtitle = "Import PDF to edit, sign & reorder",
+                accent = Color(0xFFDC2626),
+                modifier = Modifier.weight(1f),
+                onClick = onPickPdf
+            )
+        }
+
+        GlassCard(
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = PaddingValues(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FormatBadge("TIP", DayColors.CyanPrimary)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Open any scanned doc and tap Share → Export as Word (.docx) to edit your scans in MS Word or Google Docs.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = DayColors.DeepTeal,
+                    fontSize = 12.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(100.dp))
+    }
+}
+
+@Composable
+private fun FormatHubTile(
+    icon: ImageVector,
+    title: String,
+    ext: String,
+    subtitle: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    GlassCard(
+        shape = RoundedCornerShape(22.dp),
+        strong = true,
+        elevation = 6.dp,
+        contentPadding = PaddingValues(14.dp),
+        onClick = onClick,
+        modifier = modifier
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+                }
+                FormatBadge(ext, accent)
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium, fontSize = 15.sp, maxLines = 1)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = DayColors.InkMuted,
+                lineHeight = 15.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilePreviewContent(
+    preview: ParsedFilePreview,
+    onConvertToDoc: () -> Unit,
+    onExportPdf: () -> Unit,
+    onExportSvgPng: (Boolean) -> Unit,
+    onExportSheetCsv: (ParsedSheet) -> Unit,
+    onSaveText: () -> Unit,
+    onShareText: () -> Unit
+) {
+    var activeSheetIdx by remember(preview.cachedPath) { mutableIntStateOf(0) }
+    var darkChecker by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Format badge row + quick actions
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            val accent = Color(android.graphics.Color.parseColor(preview.kind.accentHex))
+            FormatBadge(preview.kind.label.uppercase(), accent)
+            GlassChip("Import to Docs", selected = true, icon = Icons.Rounded.AutoAwesome, onClick = onConvertToDoc)
+            GlassChip("Export PDF", selected = false, icon = Icons.Rounded.PictureAsPdf, onClick = onExportPdf)
+            if (preview.kind == FileFormatKind.SVG) {
+                GlassChip("PNG (Clear)", selected = false, icon = Icons.Rounded.Download) { onExportSvgPng(true) }
+                GlassChip("PNG (White)", selected = false, icon = Icons.Rounded.Image) { onExportSvgPng(false) }
+                GlassChip(if (darkChecker) "Light BG" else "Dark BG", selected = darkChecker) { darkChecker = !darkChecker }
+            }
+            if ((preview.kind == FileFormatKind.XLSX || preview.kind == FileFormatKind.CSV) && preview.sheets.isNotEmpty()) {
+                GlassChip("Export CSV", selected = false, icon = Icons.Rounded.Download) {
+                    preview.sheets.getOrNull(activeSheetIdx)?.let(onExportSheetCsv)
+                }
+            }
+            if (preview.plainText.isNotBlank()) {
+                GlassChip("Save .txt", selected = false, icon = Icons.Rounded.Download, onClick = onSaveText)
+                GlassChip("Share Text", selected = false, icon = Icons.Rounded.Share, onClick = onShareText)
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Main rich preview area
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (preview.kind) {
+                FileFormatKind.SVG -> {
+                    val bmp = remember(preview.svgPreviewPath) {
+                        preview.svgPreviewPath?.takeIf { File(it).exists() }?.let {
+                            BitmapFactory.decodeFile(it)
+                        }
+                    }
+                    GlassCard(
+                        shape = RoundedCornerShape(24.dp),
+                        strong = true,
+                        contentPadding = PaddingValues(14.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (darkChecker) Color(0xFF0F172A) else Color(0xFFF4FAFC)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = preview.fileName,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().padding(12.dp)
+                                )
+                            } else {
+                                Text("Could not render SVG preview", color = DayColors.InkMuted)
+                            }
+                        }
+                    }
+                }
+
+                FileFormatKind.DOCX, FileFormatKind.TEXT -> {
+                    GlassCard(
+                        shape = RoundedCornerShape(24.dp),
+                        strong = true,
+                        contentPadding = PaddingValues(16.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 16.dp)
+                        ) {
+                            items(preview.paragraphs) { (text, isHeading) ->
+                                if (isHeading) {
+                                    Text(
+                                        text = text,
+                                        color = DayColors.CyanPrimary,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 23.sp
+                                    )
+                                } else {
+                                    Text(
+                                        text = text,
+                                        color = DayColors.DeepTeal,
+                                        fontSize = 14.sp,
+                                        lineHeight = 21.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                FileFormatKind.XLSX, FileFormatKind.CSV -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (preview.sheets.size > 1) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(bottom = 8.dp)
+                            ) {
+                                preview.sheets.forEachIndexed { idx, s ->
+                                    GlassChip(s.name, selected = idx == activeSheetIdx) {
+                                        activeSheetIdx = idx
+                                    }
+                                }
+                            }
+                        }
+                        val sheet = preview.sheets.getOrNull(activeSheetIdx)
+                        GlassCard(
+                            shape = RoundedCornerShape(22.dp),
+                            strong = true,
+                            contentPadding = PaddingValues(8.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            if (sheet == null || sheet.rows.isEmpty()) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text("Empty spreadsheet", color = DayColors.InkMuted)
+                                }
+                            } else {
+                                val hScroll = rememberScrollState()
+                                val cols = sheet.rows.maxOf { it.size }.coerceIn(1, 24)
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .horizontalScroll(hScroll)
+                                ) {
+                                    items(sheet.rows.size) { rIdx ->
+                                        val row = sheet.rows[rIdx]
+                                        val isHeader = rIdx == 0
+                                        Row(
+                                            modifier = Modifier
+                                                .background(
+                                                    when {
+                                                        isHeader -> DayColors.CyanPrimary
+                                                        rIdx % 2 == 1 -> Color(0xFFF0FAFC)
+                                                        else -> Color.White
+                                                    }
+                                                )
+                                        ) {
+                                            // Row number gutter
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(38.dp)
+                                                    .border(0.5.dp, Color(0xFFD5E5EA))
+                                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    if (isHeader) "#" else "$rIdx",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isHeader) Color.White else DayColors.InkMuted
+                                                )
+                                            }
+                                            for (c in 0 until cols) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(122.dp)
+                                                        .border(0.5.dp, Color(0xFFD5E5EA))
+                                                        .padding(horizontal = 8.dp, vertical = 8.dp)
+                                                ) {
+                                                    Text(
+                                                        row.getOrNull(c).orEmpty(),
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
+                                                        color = if (isHeader) Color.White else DayColors.DeepTeal,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                FileFormatKind.PPTX -> {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(bottom = 18.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(preview.slides, key = { it.index }) { slide ->
+                            GlassCard(
+                                shape = RoundedCornerShape(22.dp),
+                                strong = true,
+                                contentPadding = PaddingValues(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        FormatBadge("SLIDE ${slide.index}", Color(0xFFEA580C))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            slide.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (slide.embeddedImagePath != null && File(slide.embeddedImagePath).exists()) {
+                                        val img = remember(slide.embeddedImagePath) {
+                                            BitmapFactory.Options().apply { inSampleSize = 2 }.let {
+                                                BitmapFactory.decodeFile(slide.embeddedImagePath, it)
+                                            }
+                                        }
+                                        if (img != null) {
+                                            Image(
+                                                bitmap = img.asImageBitmap(),
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(16f / 9f)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(Color(0xFFF3F8FA))
+                                            )
+                                        }
+                                    }
+                                    slide.bullets.forEach { b ->
+                                        Text(
+                                            "• $b",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = DayColors.DeepTeal
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Preview unavailable", color = DayColors.InkMuted)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+    }
+}

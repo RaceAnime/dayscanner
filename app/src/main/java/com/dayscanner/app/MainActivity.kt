@@ -16,6 +16,19 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -66,6 +80,7 @@ import com.dayscanner.app.ui.AppRoute
 import com.dayscanner.app.ui.MainViewModel
 import com.dayscanner.app.ui.components.GlassBackdrop
 import com.dayscanner.app.ui.components.GlassCard
+import com.dayscanner.app.ui.components.bouncyClickable
 import com.dayscanner.app.ui.screens.DocumentDetailScreen
 import com.dayscanner.app.ui.screens.ExportPdfDialog
 import com.dayscanner.app.ui.screens.HomeScreen
@@ -76,6 +91,7 @@ import com.dayscanner.app.ui.screens.PassportStudioScreen
 import com.dayscanner.app.ui.screens.PdfToolsScreen
 import com.dayscanner.app.ui.screens.SettingsScreen
 import com.dayscanner.app.ui.screens.SignatureScreen
+import com.dayscanner.app.ui.screens.UniversalFilesScreen
 import com.dayscanner.app.ui.theme.DayColors
 import com.dayscanner.app.ui.theme.DayscannerTheme
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
@@ -118,8 +134,16 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 if (uri != null) {
-                    if (type.startsWith("application/pdf")) vm.importPdfAsDocument(uri)
-                    else if (type.startsWith("image/")) vm.importImageUris(listOf(uri))
+                    when {
+                        type.startsWith("application/pdf") -> vm.importPdfAsDocument(uri)
+                        type == "image/svg+xml" -> vm.openUniversalFile(uri)
+                        type.startsWith("image/") -> vm.importImageUris(listOf(uri))
+                        type.startsWith("text/") ||
+                            type.contains("wordprocessingml") ||
+                            type.contains("spreadsheetml") ||
+                            type.contains("presentationml") -> vm.openUniversalFile(uri)
+                        else -> vm.openUniversalFile(uri)
+                    }
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -212,6 +236,10 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
         when (val r = state.route) {
             is AppRoute.PageEditor -> vm.navigate(AppRoute.DocDetail(r.docId))
             is AppRoute.Ocr -> vm.navigate(AppRoute.DocDetail(r.docId))
+            is AppRoute.FileHub -> {
+                if (state.filePreview != null) vm.clearFilePreview()
+                else vm.navigate(AppRoute.Home)
+            }
             is AppRoute.Signature -> {
                 if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
                 else vm.navigate(AppRoute.Home)
@@ -232,7 +260,15 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            when (val r = state.route) {
+            AnimatedContent(
+                targetState = state.route,
+                transitionSpec = {
+                    (fadeIn(tween(240)) + scaleIn(initialScale = 0.975f, animationSpec = tween(240))) togetherWith
+                        (fadeOut(tween(170)) + scaleOut(targetScale = 0.985f, animationSpec = tween(170)))
+                },
+                label = "routeTransition"
+            ) { r ->
+            when (r) {
                 is AppRoute.Home -> {
                     HomeScreen(
                         state = state,
@@ -316,6 +352,8 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                             onRename = { vm.renameDocument(doc.id, it) },
                             onMoveFolder = { vm.moveDocumentToFolder(doc.id, it) },
                             onExportPdf = { exportDocId = doc.id },
+                            onExportDocx = { vm.exportDocumentAsDocx(doc.id) },
+                            onExportTxt = { vm.exportDocumentText(doc.id) },
                             onShareImages = { ids -> vm.sharePagesAsImages(doc.id, ids) },
                             onShareLongImage = { ids -> vm.sharePagesAsLongImage(doc.id, ids) },
                             onExportSeparatePdfs = { ids -> vm.exportSeparatePdfs(doc.id, ids) },
@@ -430,6 +468,21 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onExportSheet = vm::exportPassportSheet
                     )
                 }
+                is AppRoute.FileHub -> {
+                    UniversalFilesScreen(
+                        preview = state.filePreview,
+                        onBack = { vm.navigate(AppRoute.Home) },
+                        onOpenUri = vm::openUniversalFile,
+                        onImportPdf = vm::importPdfAsDocument,
+                        onClearPreview = vm::clearFilePreview,
+                        onConvertToDoc = vm::convertPreviewToDocument,
+                        onExportPdf = vm::exportPreviewAsPdf,
+                        onExportSvgPng = vm::exportSvgPng,
+                        onExportSheetCsv = vm::exportSheetAsCsv,
+                        onSaveText = vm::saveTextToDownloads,
+                        onShareText = vm::sharePlainText
+                    )
+                }
                 is AppRoute.Settings -> {
                     SettingsScreen(
                         settings = state.settings,
@@ -439,6 +492,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onClearCache = vm::clearAllCache
                     )
                 }
+            }
             }
 
             // Floating glass bottom navigation dock with glowing cyan Scan button
@@ -549,30 +603,56 @@ private fun GlassBottomDock(
             }
         }
 
-        // Elevated glowing cyan Scan Orb
+        // Elevated glowing cyan Scan Orb with gentle breathing halo
+        val orbInf = rememberInfiniteTransition(label = "scanOrbPulse")
+        val orbHalo by orbInf.animateFloat(
+            initialValue = 0.96f,
+            targetValue = 1.12f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "orbHaloScale"
+        )
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(bottom = 14.dp)
-                .size(66.dp)
-                .shadow(
-                    elevation = 16.dp,
-                    shape = CircleShape,
-                    ambientColor = Color(0x6600899D),
-                    spotColor = Color(0x8800C2D1)
-                )
-                .clip(CircleShape)
-                .background(Brush.linearGradient(listOf(DayColors.CyanBright, DayColors.CyanPrimary)))
-                .border(2.5.dp, Color.White.copy(alpha = 0.9f), CircleShape)
-                .clickable(onClick = onScan),
+                .size(66.dp),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                Icons.Rounded.DocumentScanner,
-                contentDescription = "Scan",
-                tint = Color.White,
-                modifier = Modifier.size(30.dp)
+            Box(
+                modifier = Modifier
+                    .size(66.dp)
+                    .graphicsLayer {
+                        scaleX = orbHalo
+                        scaleY = orbHalo
+                    }
+                    .clip(CircleShape)
+                    .background(DayColors.CyanBright.copy(alpha = 0.24f))
             )
+            Box(
+                modifier = Modifier
+                    .bouncyClickable(pressedScale = 0.90f, onClick = onScan)
+                    .size(66.dp)
+                    .shadow(
+                        elevation = 16.dp,
+                        shape = CircleShape,
+                        ambientColor = Color(0x6600899D),
+                        spotColor = Color(0x8800C2D1)
+                    )
+                    .clip(CircleShape)
+                    .background(Brush.linearGradient(listOf(DayColors.CyanBright, DayColors.CyanPrimary)))
+                    .border(2.5.dp, Color.White.copy(alpha = 0.92f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.DocumentScanner,
+                    contentDescription = "Scan",
+                    tint = Color.White,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
         }
     }
 }
@@ -585,16 +665,26 @@ private fun DockItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val tint = if (selected) DayColors.CyanPrimary else DayColors.InkMuted
+    val tint by animateColorAsState(
+        if (selected) DayColors.CyanPrimary else DayColors.InkMuted,
+        animationSpec = tween(220),
+        label = "dockTint"
+    )
+    val pillBg by animateColorAsState(
+        if (selected) DayColors.CyanContainer.copy(alpha = 0.85f) else Color.Transparent,
+        animationSpec = tween(220),
+        label = "dockPill"
+    )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp)
+            .bouncyClickable(pressedScale = 0.92f, onClick = onClick)
+            .clip(RoundedCornerShape(18.dp))
+            .background(pillBg)
+            .padding(vertical = 6.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(21.dp))
         Text(
             text = label,
             color = tint,

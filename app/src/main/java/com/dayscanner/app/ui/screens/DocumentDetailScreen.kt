@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.CropRotate
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material.icons.rounded.TextSnippet
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -123,6 +125,8 @@ fun DocumentDetailScreen(
     onRename: (String) -> Unit,
     onMoveFolder: (String) -> Unit,
     onExportPdf: () -> Unit,
+    onExportDocx: () -> Unit = {},
+    onExportTxt: () -> Unit = {},
     onShareImages: (Set<String>) -> Unit,
     onShareLongImage: (Set<String>) -> Unit,
     onExportSeparatePdfs: (Set<String>) -> Unit,
@@ -664,6 +668,12 @@ fun DocumentDetailScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     ShareOptionRow(Icons.Rounded.PictureAsPdf, "Share / Save as PDF", "With watermark, password & page size") {
                         showShareSheet = false; onExportPdf()
+                    }
+                    ShareOptionRow(Icons.Rounded.Description, "Export as Word (.docx)", "Embedded page images + OCR text") {
+                        showShareSheet = false; onExportDocx()
+                    }
+                    ShareOptionRow(Icons.Rounded.TextSnippet, "Export OCR Text (.txt)", "Save extracted text to Downloads") {
+                        showShareSheet = false; onExportTxt()
                     }
                     ShareOptionRow(Icons.Rounded.Image, "Share as Images", "Send JPEGs directly") {
                         showShareSheet = false; onShareImages(selectedIds)

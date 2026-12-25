@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayscanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2100
-        versionName = "2.1.0"
+        versionCode = 3000
+        versionName = "3.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -108,6 +108,9 @@ dependencies {
 
     // Offline On-Device Selfie Segmentation (1-tap passport background removal, zero internet)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+
+    // Offline Vector SVG Renderer (crisp vector import -> PDF/PNG/JPG, zero internet)
+    implementation("com.caverock:androidsvg-aar:1.4")
 
     // Apache PDFBox for Android (merge, split, password protect / AES-128, watermark, signature stamp)
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")

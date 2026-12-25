@@ -23,15 +23,19 @@ import com.dayscanner.app.data.ScanPage
 import com.dayscanner.app.data.SignatureAsset
 import com.dayscanner.app.data.SortOrder
 import com.dayscanner.app.engine.BgRemover
+import com.dayscanner.app.engine.FileFormatKind
 import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.OcrEngine
 import com.dayscanner.app.engine.OcrLanguage
+import com.dayscanner.app.engine.ParsedFilePreview
+import com.dayscanner.app.engine.ParsedSheet
 import com.dayscanner.app.engine.PassportPaper
 import com.dayscanner.app.engine.PassportPhotoItem
 import com.dayscanner.app.engine.PassportSheetOptions
 import com.dayscanner.app.engine.PassportSheetRenderer
 import com.dayscanner.app.engine.PdfEngine
 import com.dayscanner.app.engine.PrintHelper
+import com.dayscanner.app.engine.UniversalFileEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,6 +59,7 @@ sealed class AppRoute {
         val suggestedTitle: String = ""
     ) : AppRoute()
     data object PassportStudio : AppRoute()
+    data object FileHub : AppRoute()
     data object Settings : AppRoute()
 }
 
@@ -68,7 +73,8 @@ data class MainUiState(
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val ocrResult: String = "",
-    val storageBytes: Long = 0L
+    val storageBytes: Long = 0L,
+    val filePreview: ParsedFilePreview? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -1442,5 +1448,227 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.exportsDir.mkdirs()
             toast("Temporary cache cleared")
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Universal File Hub (Word .docx, Excel .xlsx, CSV, PPTX, SVG, Text/MD)
+    // ---------------------------------------------------------------------
+    fun clearFilePreview() {
+        _state.update { it.copy(filePreview = null) }
+    }
+
+    fun openUniversalFile(uri: Uri) {
+        val ctx = appContext()
+        val displayName = UniversalFileEngine.queryDisplayName(ctx, uri)
+        val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
+        val kind = UniversalFileEngine.detectFormat(displayName, mime)
+
+        if (kind == FileFormatKind.PDF) {
+            importPdfAsDocument(uri)
+            return
+        }
+        if (kind == FileFormatKind.UNKNOWN) {
+            toast("Unsupported format: $displayName")
+            return
+        }
+
+        navigate(AppRoute.FileHub)
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Reading $displayName…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val cached = UniversalFileEngine.copyUriToCache(ctx, uri, repo.cameraCacheDir, displayName)
+                    UniversalFileEngine.parseFile(cached, displayName, kind, repo.cameraCacheDir)
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { preview ->
+                _state.update { it.copy(filePreview = preview) }
+            }.onFailure { err ->
+                toast("Could not open file: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    private fun renderPreviewBitmaps(preview: ParsedFilePreview): List<Bitmap> = when (preview.kind) {
+        FileFormatKind.SVG -> listOf(UniversalFileEngine.renderSvgHighRes(preview.cachedPath, maxDim = 2600, transparentBg = false))
+        FileFormatKind.DOCX, FileFormatKind.TEXT -> UniversalFileEngine.renderParagraphPages(
+            preview.paragraphs.ifEmpty { listOf("(Empty document)" to false) },
+            preview.fileName.substringBeforeLast('.')
+        )
+        FileFormatKind.XLSX, FileFormatKind.CSV -> preview.sheets.flatMap { UniversalFileEngine.renderSheetToPages(it) }
+        FileFormatKind.PPTX -> UniversalFileEngine.renderSlidesToPages(preview.slides)
+        else -> emptyList()
+    }
+
+    fun convertPreviewToDocument(preview: ParsedFilePreview) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Converting ${preview.kind.label} to pages…") }
+            val docId = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bmps = renderPreviewBitmaps(preview)
+                    if (bmps.isEmpty()) error("Nothing to convert")
+                    val id = UUID.randomUUID().toString()
+                    val pages = bmps.map { bmp ->
+                        val pid = UUID.randomUUID().toString()
+                        val orig = repo.newPageFile(id, pid, "orig")
+                        val proc = repo.newPageFile(id, pid, "proc")
+                        ImageProcessor.saveJpeg(bmp, orig, 95)
+                        orig.copyTo(proc, overwrite = true)
+                        bmp.recycle()
+                        ScanPage(
+                            id = pid,
+                            originalPath = orig.absolutePath,
+                            processedPath = proc.absolutePath,
+                            filter = DocFilter.ORIGINAL
+                        )
+                    }
+                    val doc = ScanDocument(
+                        id = id,
+                        title = preview.fileName.substringBeforeLast('.').ifBlank { repo.defaultTitle(preview.kind.ext.uppercase()) },
+                        folder = "General",
+                        pages = pages
+                    )
+                    persistDocs(listOf(doc) + _state.value.documents)
+                    id
+                }.getOrNull()
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (docId != null) {
+                navigate(AppRoute.DocDetail(docId))
+                toast("Imported as editable document!")
+            } else {
+                toast("Conversion failed")
+            }
+        }
+    }
+
+    fun exportPreviewAsPdf(preview: ParsedFilePreview) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Exporting crisp PDF…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bmps = renderPreviewBitmaps(preview)
+                    if (bmps.isEmpty()) error("No pages to export")
+                    val out = File(repo.exportsDir, safeFileName(preview.fileName.substringBeforeLast('.'), "pdf"))
+                    val pdf = com.tom_roush.pdfbox.pdmodel.PDDocument()
+                    try {
+                        bmps.forEachIndexed { idx, bmp ->
+                            val tmpJpg = File(repo.cameraCacheDir, "uni_pdf_${System.currentTimeMillis()}_$idx.jpg")
+                            ImageProcessor.saveJpeg(bmp, tmpJpg, 94)
+                            val w = bmp.width.toFloat()
+                            val h = bmp.height.toFloat()
+                            bmp.recycle()
+                            val ptW = if (w >= h) 842f else 595f
+                            val ptH = ptW * (h / w)
+                            val pg = com.tom_roush.pdfbox.pdmodel.PDPage(
+                                com.tom_roush.pdfbox.pdmodel.common.PDRectangle(ptW, ptH)
+                            )
+                            pdf.addPage(pg)
+                            val pdImg = java.io.FileInputStream(tmpJpg).use { fis ->
+                                com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory.createFromStream(pdf, fis)
+                            }
+                            com.tom_roush.pdfbox.pdmodel.PDPageContentStream(pdf, pg).use { cs ->
+                                cs.drawImage(pdImg, 0f, 0f, ptW, ptH)
+                            }
+                            tmpJpg.delete()
+                        }
+                        pdf.save(out)
+                    } finally {
+                        pdf.close()
+                    }
+                    PdfEngine.saveToDownloads(appContext(), out, out.name, "application/pdf")
+                    out
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { pdf ->
+                toast("Saved ${pdf.name} to Downloads/Dayscanner")
+            }.onFailure { err ->
+                toast("PDF export failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun exportSvgPng(preview: ParsedFilePreview, transparent: Boolean) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Rendering HD PNG…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bmp = UniversalFileEngine.renderSvgHighRes(preview.cachedPath, maxDim = 2800, transparentBg = transparent)
+                    val suffix = if (transparent) "_clear" else "_white"
+                    val out = File(repo.exportsDir, safeFileName(preview.fileName.substringBeforeLast('.') + suffix, "png"))
+                    ImageProcessor.savePng(bmp, out)
+                    bmp.recycle()
+                    PdfEngine.saveToGallery(appContext(), out, out.name, "image/png")
+                    out
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess {
+                toast("Saved HD PNG to Pictures/Dayscanner")
+            }.onFailure { err ->
+                toast("SVG render failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun exportSheetAsCsv(sheet: ParsedSheet, baseName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val csv = sheet.rows.joinToString("\n") { row ->
+                    row.joinToString(",") { cell ->
+                        if (cell.contains(",") || cell.contains("\"") || cell.contains("\n")) {
+                            "\"${cell.replace("\"", "\"\"")}\""
+                        } else cell
+                    }
+                }
+                val file = File(repo.exportsDir, safeFileName("${baseName}_${sheet.name}", "csv"))
+                file.writeText(csv)
+                PdfEngine.saveToDownloads(appContext(), file, file.name, "text/csv")
+                file
+            }.onSuccess {
+                toast("Saved ${it.name} to Downloads/Dayscanner")
+            }.onFailure {
+                toast("CSV export failed")
+            }
+        }
+    }
+
+    fun exportDocumentAsDocx(docId: String) {
+        val doc = getDocument(docId) ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Building Word (.docx)…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = File(repo.exportsDir, safeFileName(doc.title, "docx"))
+                    UniversalFileEngine.exportDocumentToDocx(doc, out)
+                    PdfEngine.saveToDownloads(
+                        appContext(),
+                        out,
+                        out.name,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    )
+                    out
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { file ->
+                toast("Saved Word file to Downloads/Dayscanner")
+                shareFile(file, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            }.onFailure { err ->
+                toast("DOCX export failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun exportDocumentText(docId: String) {
+        val doc = getDocument(docId) ?: return
+        val text = doc.combinedOcrText.trim()
+        if (text.isBlank()) {
+            toast("No OCR text yet — run OCR on a page first")
+            return
+        }
+        saveTextToDownloads(doc.title, text)
     }
 }
