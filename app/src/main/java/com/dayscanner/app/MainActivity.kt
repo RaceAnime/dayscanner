@@ -252,7 +252,34 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onToggleStar = vm::toggleStar,
                         onRename = vm::renameDocument,
                         onDelete = vm::deleteDocument,
-                        onDuplicate = vm::duplicateDocument
+                        onDuplicate = vm::duplicateDocument,
+                        onQuickShare = { doc ->
+                            exportDocId = doc.id
+                        },
+                        onQuickCollage = { doc ->
+                            vm.navigate(
+                                AppRoute.IdCardOrCollage(
+                                    isIdCard = false,
+                                    initialPaths = doc.pages.map { it.processedPath },
+                                    suggestedTitle = "Collage - ${doc.title}"
+                                )
+                            )
+                        },
+                        onQuickPrint = { doc ->
+                            vm.exportPdf(
+                                doc.id,
+                                ExportOptions(
+                                    pageSize = state.settings.defaultPageSize,
+                                    quality = state.settings.defaultQuality,
+                                    addPageNumbers = state.settings.includePageNumbers
+                                ),
+                                share = false,
+                                print = true
+                            )
+                        },
+                        onQuickMoveIdFolder = { doc ->
+                            vm.moveDocumentToFolder(doc.id, "ID Cards")
+                        }
                     )
                 }
                 is AppRoute.DocDetail -> {
@@ -268,12 +295,27 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                             onSignPage = { pageId -> vm.navigate(AppRoute.Signature(doc.id, pageId)) },
                             onRotatePage = { pageId -> vm.rotatePageQuick(doc.id, pageId) },
                             onDeletePage = { pageId -> vm.deletePage(doc.id, pageId) },
+                            onDeletePages = { ids -> vm.deletePages(doc.id, ids) },
                             onMovePage = { idx, delta -> vm.movePage(doc.id, idx, delta) },
-                            onApplyFilterAll = { flt -> vm.applyFilterToAllPages(doc.id, flt) },
+                            onBatchTransform = { ids, flt, rot, trim ->
+                                vm.batchTransformPages(doc.id, ids, flt, rot, trim)
+                            },
+                            onOpenCollage = { paths ->
+                                vm.navigate(
+                                    AppRoute.IdCardOrCollage(
+                                        isIdCard = false,
+                                        initialPaths = paths,
+                                        suggestedTitle = "Collage - ${doc.title}"
+                                    )
+                                )
+                            },
                             onRename = { vm.renameDocument(doc.id, it) },
                             onMoveFolder = { vm.moveDocumentToFolder(doc.id, it) },
                             onExportPdf = { exportDocId = doc.id },
-                            onShareImages = { vm.shareDocumentImages(doc.id) },
+                            onShareImages = { ids -> vm.sharePagesAsImages(doc.id, ids) },
+                            onShareLongImage = { ids -> vm.sharePagesAsLongImage(doc.id, ids) },
+                            onExportSeparatePdfs = { ids -> vm.exportSeparatePdfs(doc.id, ids) },
+                            onSaveToGallery = { ids -> vm.savePagesToGallery(doc.id, ids) },
                             onPrint = {
                                 vm.exportPdf(
                                     doc.id,
@@ -359,9 +401,11 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                 is AppRoute.IdCardOrCollage -> {
                     IdCardCollageScreen(
                         isIdCard = r.isIdCard,
+                        initialPaths = r.initialPaths,
+                        suggestedTitle = r.suggestedTitle,
                         onBack = { vm.navigate(AppRoute.Home) },
-                        onCreateIdCard = vm::composeIdCardDocument,
-                        onCreateCollage = vm::composeCollageDocument
+                        onImportUris = vm::copyUrisToTilePaths,
+                        onSaveCollage = vm::composeSmartCollageDocument
                     )
                 }
                 is AppRoute.Settings -> {

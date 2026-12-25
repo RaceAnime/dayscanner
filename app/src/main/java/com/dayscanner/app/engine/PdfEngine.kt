@@ -260,6 +260,39 @@ object PdfEngine {
     }
 
     /**
+     * Saves any file into public Pictures/Dayscanner via MediaStore (scoped storage safe).
+     */
+    fun saveToGallery(context: Context, source: File, displayName: String, mimeType: String = "image/jpeg"): Uri? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Dayscanner")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(source).use { inp -> inp.copyTo(out) }
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri
+            } else {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "Dayscanner"
+                ).apply { mkdirs() }
+                val dest = File(dir, displayName)
+                source.copyTo(dest, overwrite = true)
+                Uri.fromFile(dest)
+            }
+        }.getOrNull()
+    }
+
+    /**
      * Saves any file into public Downloads/Dayscanner via MediaStore (scoped storage safe).
      */
     fun saveToDownloads(context: Context, source: File, displayName: String, mimeType: String): Uri? {

@@ -40,19 +40,20 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build release APK
+      - name: Build release APK and Play Store AAB
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle --no-daemon assembleRelease --stacktrace
+        run: gradle --no-daemon assembleRelease bundleRelease --stacktrace
 
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/Dayscanner-release.apk
+          cp app/build/outputs/bundle/release/app-release.aab dist/Dayscanner-release.aab
           cd dist
-          sha256sum Dayscanner-release.apk > SHA256SUMS
+          sha256sum Dayscanner-release.apk Dayscanner-release.aab > SHA256SUMS
           cat SHA256SUMS
           "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner" verify --print-certs Dayscanner-release.apk
 

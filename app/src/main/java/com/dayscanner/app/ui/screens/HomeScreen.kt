@@ -103,7 +103,11 @@ fun HomeScreen(
     onToggleStar: (String) -> Unit,
     onRename: (String, String) -> Unit,
     onDelete: (String) -> Unit,
-    onDuplicate: (String) -> Unit
+    onDuplicate: (String) -> Unit,
+    onQuickShare: (ScanDocument) -> Unit = {},
+    onQuickCollage: (ScanDocument) -> Unit = {},
+    onQuickPrint: (ScanDocument) -> Unit = {},
+    onQuickMoveIdFolder: (ScanDocument) -> Unit = {}
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showNewFolder by remember { mutableStateOf(false) }
@@ -350,7 +354,49 @@ fun HomeScreen(
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // Recents quick-action strip directly under latest doc (1-tap Share / Collage / Print / ID Folder)
+        val latestDoc = docs.firstOrNull()
+        if (latestDoc != null && state.searchQuery.isBlank()) {
+            GlassCard(
+                shape = RoundedCornerShape(18.dp),
+                strong = true,
+                elevation = 4.dp,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "Latest: ${latestDoc.title}",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "${latestDoc.pages.size}p",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = DayColors.CyanPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        GlassChip("Share", selected = false) { onQuickShare(latestDoc) }
+                        GlassChip("Collage", selected = false) { onQuickCollage(latestDoc) }
+                        GlassChip("Print A4", selected = false) { onQuickPrint(latestDoc) }
+                        GlassChip("Add to ID Folder", selected = false) { onQuickMoveIdFolder(latestDoc) }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
 
         // Documents list / grid
         if (docs.isEmpty()) {

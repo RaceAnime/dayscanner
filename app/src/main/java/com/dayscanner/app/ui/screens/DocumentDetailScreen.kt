@@ -1,16 +1,19 @@
 package com.dayscanner.app.ui.screens
 
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,26 +21,39 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.CropRotate
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -65,12 +81,14 @@ import androidx.compose.ui.unit.sp
 import com.dayscanner.app.data.DocFilter
 import com.dayscanner.app.data.ScanDocument
 import com.dayscanner.app.ui.components.GlassCard
+import com.dayscanner.app.ui.components.GlassChip
 import com.dayscanner.app.ui.components.GlassIconButton
 import com.dayscanner.app.ui.components.QuickActionOrb
 import com.dayscanner.app.ui.theme.DayColors
 import kotlinx.coroutines.launch
 import java.io.File
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DocumentDetailScreen(
     doc: ScanDocument,
@@ -82,26 +100,46 @@ fun DocumentDetailScreen(
     onSignPage: (String) -> Unit,
     onRotatePage: (String) -> Unit,
     onDeletePage: (String) -> Unit,
+    onDeletePages: (Set<String>) -> Unit,
     onMovePage: (Int, Int) -> Unit,
-    onApplyFilterAll: (DocFilter) -> Unit,
+    onBatchTransform: (Set<String>, DocFilter?, Int, Boolean) -> Unit,
+    onOpenCollage: (List<String>) -> Unit,
     onRename: (String) -> Unit,
     onMoveFolder: (String) -> Unit,
     onExportPdf: () -> Unit,
-    onShareImages: () -> Unit,
+    onShareImages: (Set<String>) -> Unit,
+    onShareLongImage: (Set<String>) -> Unit,
+    onExportSeparatePdfs: (Set<String>) -> Unit,
+    onSaveToGallery: (Set<String>) -> Unit,
     onPrint: () -> Unit,
     onDeleteDoc: () -> Unit
 ) {
     val pagerState = rememberPagerState(pageCount = { doc.pages.size.coerceAtLeast(1) })
     val scope = rememberCoroutineScope()
+    var gridMode by remember { mutableStateOf(doc.pages.size >= 4) }
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
     var menuOpen by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var renameText by remember(doc.title) { mutableStateOf(doc.title) }
     var showMoveFolder by remember { mutableStateOf(false) }
-    var showFilterAll by remember { mutableStateOf(false) }
+    var showBatchEdit by remember { mutableStateOf(false) }
+    var showShareSheet by remember { mutableStateOf(false) }
     var confirmDeleteDoc by remember { mutableStateOf(false) }
 
     val currentIdx = pagerState.currentPage.coerceIn(0, (doc.pages.size - 1).coerceAtLeast(0))
     val currentPage = doc.pages.getOrNull(currentIdx)
+    val allSelected = doc.pages.isNotEmpty() && selectedIds.size == doc.pages.size
+
+    fun toggleSelect(pageId: String) {
+        selectedIds = if (pageId in selectedIds) selectedIds - pageId else selectedIds + pageId
+        if (selectedIds.isEmpty()) selectMode = false
+    }
+
+    fun targetPagePaths(): List<String> =
+        if (selectedIds.isNotEmpty()) doc.pages.filter { it.id in selectedIds }.map { it.processedPath }
+        else doc.pages.map { it.processedPath }
 
     Column(
         modifier = Modifier
@@ -110,187 +148,300 @@ fun DocumentDetailScreen(
     ) {
         Spacer(Modifier.height(12.dp))
 
-        // Top bar
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onClick = onBack)
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f).clickable { showRename = true }) {
+        // Top bar (adapts cleanly for multi-select mode!)
+        if (selectMode) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                GlassIconButton(Icons.Rounded.Close, "Cancel selection") {
+                    selectMode = false
+                    selectedIds = emptySet()
+                }
+                Spacer(Modifier.width(10.dp))
                 Text(
-                    doc.title,
+                    "${selectedIds.size} selected",
                     style = MaterialTheme.typography.titleLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    "Page ${currentIdx + 1} of ${doc.pages.size} · ${doc.folder}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = DayColors.InkMuted
-                )
-            }
-            GlassIconButton(Icons.Rounded.PictureAsPdf, "Export PDF", tint = DayColors.CyanPrimary, onClick = onExportPdf)
-            Spacer(Modifier.width(6.dp))
-            Box {
-                GlassIconButton(Icons.Rounded.MoreVert, "More", onClick = { menuOpen = true })
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text("Rename") },
-                        leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, null) },
-                        onClick = { menuOpen = false; showRename = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Move to Folder") },
-                        leadingIcon = { Icon(Icons.Rounded.DriveFileMove, null) },
-                        onClick = { menuOpen = false; showMoveFolder = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Apply Filter to All") },
-                        leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null) },
-                        onClick = { menuOpen = false; showFilterAll = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Share as Images") },
-                        leadingIcon = { Icon(Icons.Rounded.Share, null) },
-                        onClick = { menuOpen = false; onShareImages() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Print (A4)") },
-                        leadingIcon = { Icon(Icons.Rounded.Print, null) },
-                        onClick = { menuOpen = false; onPrint() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete Document", color = DayColors.Danger) },
-                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = DayColors.Danger) },
-                        onClick = { menuOpen = false; confirmDeleteDoc = true }
-                    )
+                GlassChip(if (allSelected) "Deselect All" else "Select All", selected = allSelected) {
+                    selectedIds = if (allSelected) emptySet() else doc.pages.map { it.id }.toSet()
                 }
             }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // Main swipeable page viewer
-        GlassCard(
-            shape = RoundedCornerShape(24.dp),
-            strong = true,
-            elevation = 10.dp,
-            contentPadding = PaddingValues(10.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        ) {
-            HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { idx ->
-                val page = doc.pages.getOrNull(idx)
-                val bmp = remember(page?.processedPath) {
-                    page?.processedPath?.takeIf { File(it).exists() }?.let { path ->
-                        BitmapFactory.Options().apply { inSampleSize = 1 }.let {
-                            BitmapFactory.decodeFile(path, it)
-                        }
-                    }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onClick = onBack)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f).clickable { showRename = true }) {
+                    Text(
+                        doc.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${doc.pages.size} page${if (doc.pages.size == 1) "" else "s"} · ${doc.folder}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = DayColors.InkMuted
+                    )
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFFF6FAFB)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Page ${idx + 1}",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                GlassIconButton(
+                    icon = if (gridMode) Icons.Rounded.ViewCarousel else Icons.Rounded.GridView,
+                    contentDescription = "Toggle grid",
+                    onClick = { gridMode = !gridMode }
+                )
+                Spacer(Modifier.width(6.dp))
+                GlassIconButton(
+                    icon = Icons.Rounded.Share,
+                    contentDescription = "Share options",
+                    tint = DayColors.CyanPrimary,
+                    onClick = { showShareSheet = true }
+                )
+                Spacer(Modifier.width(6.dp))
+                Box {
+                    GlassIconButton(Icons.Rounded.MoreVert, "More", onClick = { menuOpen = true })
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Create Collage / ID Sheet") },
+                            leadingIcon = { Icon(Icons.Rounded.Dashboard, null, tint = DayColors.CyanPrimary) },
+                            onClick = { menuOpen = false; onOpenCollage(doc.pages.map { it.processedPath }) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Batch Edit (Filters / Trim / Rotate)") },
+                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null) },
+                            onClick = { menuOpen = false; showBatchEdit = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Select Multiple Pages") },
+                            leadingIcon = { Icon(Icons.Rounded.Checklist, null) },
+                            onClick = {
+                                menuOpen = false
+                                gridMode = true
+                                selectMode = true
+                                selectedIds = doc.pages.map { it.id }.toSet()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Save All to Gallery") },
+                            leadingIcon = { Icon(Icons.Rounded.SaveAlt, null) },
+                            onClick = { menuOpen = false; onSaveToGallery(emptySet()) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Export PDF / Lock / Watermark") },
+                            leadingIcon = { Icon(Icons.Rounded.PictureAsPdf, null) },
+                            onClick = { menuOpen = false; onExportPdf() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Print (A4)") },
+                            leadingIcon = { Icon(Icons.Rounded.Print, null) },
+                            onClick = { menuOpen = false; onPrint() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, null) },
+                            onClick = { menuOpen = false; showRename = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Folder") },
+                            leadingIcon = { Icon(Icons.Rounded.DriveFileMove, null) },
+                            onClick = { menuOpen = false; showMoveFolder = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete Document", color = DayColors.Danger) },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = DayColors.Danger) },
+                            onClick = { menuOpen = false; confirmDeleteDoc = true }
                         )
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
-        // Thumbnail strip + reorder
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Main view: Multi-Page Grid OR Swipeable Pager
+        if (gridMode) {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 116.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 12.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                itemsIndexed(doc.pages, key = { _, p -> p.id }) { idx, p ->
-                    val selected = idx == currentIdx
-                    val tb = remember(p.processedPath) {
-                        BitmapFactory.Options().apply { inSampleSize = 6 }.let {
-                            BitmapFactory.decodeFile(p.processedPath, it)
+                itemsIndexed(doc.pages, key = { _, p -> p.id }) { idx, page ->
+                    val isSel = page.id in selectedIds
+                    val tb = remember(page.processedPath) {
+                        BitmapFactory.Options().apply { inSampleSize = 4 }.let {
+                            BitmapFactory.decodeFile(page.processedPath, it)
                         }
                     }
-                    Box(
+                    GlassCard(
+                        shape = RoundedCornerShape(16.dp),
+                        strong = true,
+                        elevation = 4.dp,
+                        contentPadding = PaddingValues(5.dp),
                         modifier = Modifier
-                            .size(width = 50.dp, height = 64.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .aspectRatio(0.76f)
                             .border(
-                                width = if (selected) 2.5.dp else 1.dp,
-                                color = if (selected) DayColors.CyanPrimary else Color.White,
-                                shape = RoundedCornerShape(10.dp)
+                                width = if (isSel) 2.5.dp else 0.dp,
+                                color = if (isSel) DayColors.CyanPrimary else Color.Transparent,
+                                shape = RoundedCornerShape(16.dp)
                             )
-                            .clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
+                            .combinedClickable(
+                                onClick = {
+                                    if (selectMode) {
+                                        toggleSelect(page.id)
+                                    } else {
+                                        gridMode = false
+                                        scope.launch { pagerState.scrollToPage(idx) }
+                                    }
+                                },
+                                onLongClick = {
+                                    selectMode = true
+                                    toggleSelect(page.id)
+                                }
+                            )
                     ) {
-                        if (tb != null) {
-                            Image(
-                                bitmap = tb.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .background(DayColors.DeepTeal.copy(alpha = 0.65f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("${idx + 1}", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        Box(modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(11.dp)).background(Color(0xFFF3F8FA))) {
+                            if (tb != null) {
+                                Image(
+                                    bitmap = tb.asImageBitmap(),
+                                    contentDescription = "Page ${idx + 1}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(5.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DayColors.DeepTeal.copy(alpha = 0.72f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    String.format("%02d", idx + 1),
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (selectMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(5.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSel) DayColors.CyanPrimary else Color.White.copy(alpha = 0.85f))
+                                        .border(1.5.dp, DayColors.CyanPrimary, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isSel) {
+                                        Icon(Icons.Rounded.CheckCircle, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            Spacer(Modifier.width(6.dp))
-            if (doc.pages.size > 1) {
-                GlassIconButton(
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Move page left",
-                    modifier = Modifier.size(36.dp),
-                    onClick = {
+        } else {
+            GlassCard(
+                shape = RoundedCornerShape(24.dp),
+                strong = true,
+                elevation = 10.dp,
+                contentPadding = PaddingValues(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { idx ->
+                    val page = doc.pages.getOrNull(idx)
+                    val bmp = remember(page?.processedPath) {
+                        page?.processedPath?.takeIf { File(it).exists() }?.let { path ->
+                            BitmapFactory.Options().apply { inSampleSize = 1 }.let {
+                                BitmapFactory.decodeFile(path, it)
+                            }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFFF6FAFB)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Page ${idx + 1}",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Thumbnail strip + reorder
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                    itemsIndexed(doc.pages, key = { _, p -> p.id }) { idx, p ->
+                        val selected = idx == currentIdx
+                        val tb = remember(p.processedPath) {
+                            BitmapFactory.Options().apply { inSampleSize = 6 }.let {
+                                BitmapFactory.decodeFile(p.processedPath, it)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(width = 50.dp, height = 64.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(
+                                    width = if (selected) 2.5.dp else 1.dp,
+                                    color = if (selected) DayColors.CyanPrimary else Color.White,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
+                        ) {
+                            if (tb != null) {
+                                Image(bitmap = tb.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(DayColors.DeepTeal.copy(alpha = 0.65f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("${idx + 1}", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                if (doc.pages.size > 1) {
+                    GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Move left", modifier = Modifier.size(36.dp)) {
                         if (currentIdx > 0) {
                             onMovePage(currentIdx, -1)
                             scope.launch { pagerState.scrollToPage(currentIdx - 1) }
                         }
                     }
-                )
-                Spacer(Modifier.width(4.dp))
-                GlassIconButton(
-                    icon = Icons.AutoMirrored.Rounded.ArrowForward,
-                    contentDescription = "Move page right",
-                    modifier = Modifier.size(36.dp),
-                    onClick = {
+                    Spacer(Modifier.width(4.dp))
+                    GlassIconButton(Icons.AutoMirrored.Rounded.ArrowForward, "Move right", modifier = Modifier.size(36.dp)) {
                         if (currentIdx < doc.pages.lastIndex) {
                             onMovePage(currentIdx, 1)
                             scope.launch { pagerState.scrollToPage(currentIdx + 1) }
                         }
                     }
-                )
-                Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                GlassIconButton(Icons.Rounded.AddAPhoto, "Add page", tint = DayColors.CyanPrimary, modifier = Modifier.size(40.dp), onClick = onAddPageScan)
             }
-            GlassIconButton(
-                icon = Icons.Rounded.AddAPhoto,
-                contentDescription = "Add page",
-                tint = DayColors.CyanPrimary,
-                modifier = Modifier.size(40.dp),
-                onClick = onAddPageScan
-            )
         }
 
         Spacer(Modifier.height(10.dp))
 
-        // Bottom frosted toolbar
+        // Bottom frosted toolbar (switches cleanly for multi-select!)
         GlassCard(
             shape = RoundedCornerShape(24.dp),
             strong = true,
@@ -298,51 +449,121 @@ fun DocumentDetailScreen(
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                QuickActionOrb(
-                    icon = Icons.Rounded.CropRotate,
-                    label = "Edit",
-                    modifier = Modifier.weight(1f),
-                    onClick = { currentPage?.let { onEditPage(it.id) } }
-                )
-                QuickActionOrb(
-                    icon = Icons.Rounded.RotateRight,
-                    label = "Rotate",
-                    accent = Color(0xFF0284C7),
-                    containerColor = Color(0xFFE0F2FE),
-                    modifier = Modifier.weight(1f),
-                    onClick = { currentPage?.let { onRotatePage(it.id) } }
-                )
-                QuickActionOrb(
-                    icon = Icons.Rounded.TextFields,
-                    label = "OCR",
-                    accent = Color(0xFF0D9488),
-                    containerColor = Color(0xFFCCFBF1),
-                    modifier = Modifier.weight(1f),
-                    onClick = { currentPage?.let { onOcrPage(it.id) } }
-                )
-                QuickActionOrb(
-                    icon = Icons.Rounded.Draw,
-                    label = "Sign",
-                    accent = Color(0xFF4F46E5),
-                    containerColor = Color(0xFFE0E7FF),
-                    modifier = Modifier.weight(1f),
-                    onClick = { currentPage?.let { onSignPage(it.id) } }
-                )
-                QuickActionOrb(
-                    icon = Icons.Rounded.Delete,
-                    label = "Remove",
-                    accent = DayColors.Danger,
-                    containerColor = DayColors.DangerSoft,
-                    modifier = Modifier.weight(1f),
-                    onClick = { currentPage?.let { onDeletePage(it.id) } }
-                )
+            if (selectMode) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    QuickActionOrb(Icons.Rounded.Share, "Share", modifier = Modifier.weight(1f)) {
+                        showShareSheet = true
+                    }
+                    QuickActionOrb(Icons.Rounded.Dashboard, "Collage", accent = Color(0xFF4F46E5), containerColor = Color(0xFFE0E7FF), modifier = Modifier.weight(1f)) {
+                        onOpenCollage(targetPagePaths())
+                    }
+                    QuickActionOrb(Icons.Rounded.AutoAwesome, "Batch Edit", accent = Color(0xFF0284C7), containerColor = Color(0xFFE0F2FE), modifier = Modifier.weight(1f)) {
+                        showBatchEdit = true
+                    }
+                    QuickActionOrb(Icons.Rounded.SaveAlt, "Gallery", accent = Color(0xFF0D9488), containerColor = Color(0xFFCCFBF1), modifier = Modifier.weight(1f)) {
+                        onSaveToGallery(selectedIds)
+                    }
+                    QuickActionOrb(Icons.Rounded.Delete, "Delete", accent = DayColors.Danger, containerColor = DayColors.DangerSoft, modifier = Modifier.weight(1f)) {
+                        onDeletePages(selectedIds)
+                        selectedIds = emptySet()
+                        selectMode = false
+                    }
+                }
+            } else {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    QuickActionOrb(Icons.Rounded.CropRotate, "Edit", modifier = Modifier.weight(1f)) {
+                        currentPage?.let { onEditPage(it.id) }
+                    }
+                    QuickActionOrb(Icons.Rounded.Dashboard, "Collage", accent = Color(0xFF4F46E5), containerColor = Color(0xFFE0E7FF), modifier = Modifier.weight(1f)) {
+                        onOpenCollage(doc.pages.map { it.processedPath })
+                    }
+                    QuickActionOrb(Icons.Rounded.RotateRight, "Rotate", accent = Color(0xFF0284C7), containerColor = Color(0xFFE0F2FE), modifier = Modifier.weight(1f)) {
+                        currentPage?.let { onRotatePage(it.id) }
+                    }
+                    QuickActionOrb(Icons.Rounded.TextFields, "OCR", accent = Color(0xFF0D9488), containerColor = Color(0xFFCCFBF1), modifier = Modifier.weight(1f)) {
+                        currentPage?.let { onOcrPage(it.id) }
+                    }
+                    QuickActionOrb(Icons.Rounded.Draw, "Sign", accent = Color(0xFF0F766E), containerColor = Color(0xFFCCFBF1), modifier = Modifier.weight(1f)) {
+                        currentPage?.let { onSignPage(it.id) }
+                    }
+                }
             }
         }
         Spacer(Modifier.height(14.dp))
+    }
+
+    // Batch Edit dialog (applies to selected pages or ALL pages)
+    if (showBatchEdit) {
+        val label = if (selectedIds.isNotEmpty()) "${selectedIds.size} selected page(s)" else "all ${doc.pages.size} page(s)"
+        AlertDialog(
+            onDismissRequest = { showBatchEdit = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Batch Edit · $label") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Quick Fixes", style = MaterialTheme.typography.labelLarge, color = DayColors.CyanPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassChip("Rotate 90°", false, Icons.Rounded.RotateRight) {
+                            showBatchEdit = false
+                            onBatchTransform(selectedIds, null, 90, false)
+                        }
+                        GlassChip("Trim Bars", false, Icons.Rounded.Crop) {
+                            showBatchEdit = false
+                            onBatchTransform(selectedIds, null, 0, true)
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("Apply Filter", style = MaterialTheme.typography.labelLarge, color = DayColors.CyanPrimary)
+                    DocFilter.entries.chunked(3).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { flt ->
+                                GlassChip(flt.label, false) {
+                                    showBatchEdit = false
+                                    onBatchTransform(selectedIds, flt, 0, false)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBatchEdit = false }) { Text("Close") } }
+        )
+    }
+
+    // Upgraded CamScanner-style Share Sheet (zero paywall crowns!)
+    if (showShareSheet) {
+        val count = if (selectedIds.isNotEmpty()) selectedIds.size else doc.pages.size
+        AlertDialog(
+            onDismissRequest = { showShareSheet = false },
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("Share / Export ($count page${if (count == 1) "" else "s"})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ShareOptionRow(Icons.Rounded.PictureAsPdf, "Share / Save as PDF", "With watermark, password & page size") {
+                        showShareSheet = false; onExportPdf()
+                    }
+                    ShareOptionRow(Icons.Rounded.Image, "Share as Images", "Send JPEGs directly") {
+                        showShareSheet = false; onShareImages(selectedIds)
+                    }
+                    ShareOptionRow(Icons.Rounded.ViewCarousel, "Share as Long Image", "Stitch pages vertically into one image") {
+                        showShareSheet = false; onShareLongImage(selectedIds)
+                    }
+                    ShareOptionRow(Icons.Rounded.PictureAsPdf, "Export Separate PDFs", "One PDF per page to Downloads/Dayscanner") {
+                        showShareSheet = false; onExportSeparatePdfs(selectedIds)
+                    }
+                    ShareOptionRow(Icons.Rounded.SaveAlt, "Save to Gallery", "Pictures/Dayscanner") {
+                        showShareSheet = false; onSaveToGallery(selectedIds)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "1:1 ID Print Tip: Choose \"Actual Size\" (100% scale) in your printer dialog for exact card size.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = DayColors.CyanPrimary
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { showShareSheet = false }) { Text("Close") } }
+        )
     }
 
     if (showRename) {
@@ -366,34 +587,13 @@ fun DocumentDetailScreen(
             text = {
                 Column {
                     folders.forEach { f ->
-                        TextButton(
-                            onClick = { onMoveFolder(f); showMoveFolder = false },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                        TextButton(onClick = { onMoveFolder(f); showMoveFolder = false }, modifier = Modifier.fillMaxWidth()) {
                             Text(f, color = if (f == doc.folder) DayColors.CyanPrimary else DayColors.DeepTeal)
                         }
                     }
                 }
             },
             confirmButton = { TextButton(onClick = { showMoveFolder = false }) { Text("Close") } }
-        )
-    }
-
-    if (showFilterAll) {
-        AlertDialog(
-            onDismissRequest = { showFilterAll = false },
-            title = { Text("Apply Filter to All Pages") },
-            text = {
-                Column {
-                    DocFilter.entries.forEach { flt ->
-                        TextButton(
-                            onClick = { onApplyFilterAll(flt); showFilterAll = false },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text(flt.label, color = DayColors.DeepTeal) }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showFilterAll = false }) { Text("Cancel") } }
         )
     }
 
@@ -409,5 +609,37 @@ fun DocumentDetailScreen(
             },
             dismissButton = { TextButton(onClick = { confirmDeleteDoc = false }) { Text("Cancel") } }
         )
+    }
+}
+
+@Composable
+private fun ShareOptionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(DayColors.CyanContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = DayColors.CyanPrimary, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontSize = 14.sp)
+            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = DayColors.InkMuted)
+        }
     }
 }

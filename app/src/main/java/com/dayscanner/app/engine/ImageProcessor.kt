@@ -13,7 +13,10 @@ import android.graphics.PointF
 import android.graphics.RectF
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
+import com.dayscanner.app.data.CollageTemplate
+import com.dayscanner.app.data.CollageTile
 import com.dayscanner.app.data.DocFilter
+import com.dayscanner.app.data.PageSizePreset
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.hypot
@@ -106,7 +109,9 @@ object ImageProcessor {
 
         working = when (filter) {
             DocFilter.ORIGINAL -> working
+            DocFilter.LIGHTEN -> applyColorMatrix(working, contrast = 1.12f, saturation = 1.06f, brightness = 28f)
             DocFilter.MAGIC -> applyMagicColor(working)
+            DocFilter.NO_SHADOW -> applyShadowRemoval(working)
             DocFilter.VIBRANT -> applyColorMatrix(working, contrast = 1.28f, saturation = 1.25f, brightness = 16f)
             DocFilter.GRAY -> applyColorMatrix(working, contrast = 1.22f, saturation = 0f, brightness = 12f)
             DocFilter.BW -> applyAdaptiveBw(working)
@@ -224,6 +229,129 @@ object ImageProcessor {
         val out = applyColorMatrix(boosted, contrast = 1.42f, saturation = 1.15f, brightness = 18f)
         boosted.recycle()
         return out
+    }
+
+    /**
+     * Illumination normalization: divides each pixel by a smooth local background
+     * estimate to strip uneven phone/hand shadows while preserving ink & card colors.
+     */
+    private fun applyShadowRemoval(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        val dsW = max(16, w / 20)
+        val dsH = max(16, h / 20)
+        val small = Bitmap.createScaledBitmap(src, dsW, dsH, true)
+        val sPx = IntArray(dsW * dsH)
+        small.getPixels(sPx, 0, dsW, 0, 0, dsW, dsH)
+        // Simple dilation pass so dark text doesn't pull down local background estimate
+        val dilated = IntArray(dsW * dsH)
+        for (y in 0 until dsH) {
+            for (x in 0 until dsW) {
+                var maxR = 0; var maxG = 0; var maxB = 0
+                for (dy in -1..1) {
+                    val ny = (y + dy).coerceIn(0, dsH - 1)
+                    for (dx in -1..1) {
+                        val nx = (x + dx).coerceIn(0, dsW - 1)
+                        val c = sPx[ny * dsW + nx]
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        if (r > maxR) maxR = r
+                        if (g > maxG) maxG = g
+                        if (b > maxB) maxB = b
+                    }
+                }
+                dilated[y * dsW + x] = Color.rgb(maxR.coerceAtLeast(100), maxG.coerceAtLeast(100), maxB.coerceAtLeast(100))
+            }
+        }
+        small.setPixels(dilated, 0, dsW, 0, 0, dsW, dsH)
+        val bg = Bitmap.createScaledBitmap(small, w, h, true)
+        small.recycle()
+
+        val px = IntArray(w * h)
+        val bgPx = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        bg.getPixels(bgPx, 0, w, 0, 0, w, h)
+        bg.recycle()
+
+        for (i in px.indices) {
+            val c = px[i]
+            val b = bgPx[i]
+            val nr = (((c shr 16) and 0xFF) * 246 / max(60, (b shr 16) and 0xFF)).coerceIn(0, 255)
+            val ng = (((c shr 8) and 0xFF) * 246 / max(60, (b shr 8) and 0xFF)).coerceIn(0, 255)
+            val nb = ((c and 0xFF) * 246 / max(60, b and 0xFF)).coerceIn(0, 255)
+            px[i] = Color.rgb(nr, ng, nb)
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(px, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    /**
+     * Automatically trims dark/black (or near-uniform solid) screenshot letterboxing
+     * bars from all four edges. Safe fallback: returns original if crop would be tiny.
+     */
+    fun trimSolidBorders(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w < 60 || h < 60) return src
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        fun isBorderRow(y: Int): Boolean {
+            val step = max(1, w / 48)
+            var dark = 0
+            var total = 0
+            var minL = 255
+            var maxL = 0
+            var x = 0
+            while (x < w) {
+                val c = pixels[y * w + x]
+                val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                if (lum < 28) dark++
+                if (lum < minL) minL = lum
+                if (lum > maxL) maxL = lum
+                total++
+                x += step
+            }
+            return (dark.toFloat() / total > 0.90f) || (maxL - minL < 10 && minL < 40)
+        }
+
+        fun isBorderCol(x: Int, yStart: Int, yEnd: Int): Boolean {
+            val step = max(1, (yEnd - yStart) / 48)
+            var dark = 0
+            var total = 0
+            var minL = 255
+            var maxL = 0
+            var y = yStart
+            while (y < yEnd) {
+                val c = pixels[y * w + x]
+                val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                if (lum < 28) dark++
+                if (lum < minL) minL = lum
+                if (lum > maxL) maxL = lum
+                total++
+                y += step
+            }
+            return total > 0 && ((dark.toFloat() / total > 0.90f) || (maxL - minL < 10 && minL < 40))
+        }
+
+        var top = 0
+        while (top < h / 3 && isBorderRow(top)) top++
+        var bottom = h - 1
+        while (bottom > (h * 2) / 3 && isBorderRow(bottom)) bottom--
+        if (bottom <= top + 40) return src
+
+        var left = 0
+        while (left < w / 3 && isBorderCol(left, top, bottom)) left++
+        var right = w - 1
+        while (right > (w * 2) / 3 && isBorderCol(right, top, bottom)) right--
+
+        val cw = right - left + 1
+        val ch = bottom - top + 1
+        if (cw < w * 0.25f || ch < h * 0.25f) return src
+        if (top <= 4 && left <= 4 && right >= w - 5 && bottom >= h - 5) return src
+        return Bitmap.createBitmap(src, left, top, cw, ch)
     }
 
     /**
@@ -395,6 +523,148 @@ object ImageProcessor {
             val rect = RectF(x, y, x + cellW, y + cellH)
             drawBitmapFit(canvas, bmp, rect)
             canvas.drawRect(rect, framePaint)
+        }
+        return out
+    }
+
+    /**
+     * Multi-page Smart Collage composer with per-tile rotation, scale, auto-trim,
+     * paper preset, optional border frame, and optional watermark.
+     */
+    fun composeSmartCollagePages(
+        tiles: List<CollageTile>,
+        template: CollageTemplate,
+        paperPreset: PageSizePreset = PageSizePreset.A4,
+        watermarkText: String = "",
+        drawFrame: Boolean = true
+    ): List<Bitmap> {
+        if (tiles.isEmpty()) return emptyList()
+        val (w, h) = when (paperPreset) {
+            PageSizePreset.LETTER -> 1700 to 2200
+            PageSizePreset.LEGAL -> 1700 to 2800
+            else -> 1654 to 2339 // A4 @ 200 DPI
+        }
+        val cols = template.cols
+        val rows = template.rows
+        val perPage = template.perPage
+        val chunks = tiles.chunked(perPage)
+        val margin = 64f
+        val spacing = if (cols >= 3 || rows >= 3) 28f else 40f
+        val cellW = (w - margin * 2 - spacing * (cols - 1)) / cols
+        val cellH = (h - margin * 2 - spacing * (rows - 1)) / rows
+
+        val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = 2.5f
+        }
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#64748B")
+            textSize = 26f
+            textAlign = Paint.Align.CENTER
+        }
+
+        return chunks.map { pageTiles ->
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawColor(Color.WHITE)
+
+            pageTiles.forEachIndexed { idx, tile ->
+                val raw = decodeSampled(tile.path, 1400) ?: return@forEachIndexed
+                val trimmed = if (tile.autoTrim) {
+                    val t = trimSolidBorders(raw)
+                    if (t != raw) raw.recycle()
+                    t
+                } else raw
+                val finalBmp = if (tile.rotationDeg % 360 != 0) {
+                    val m = Matrix().apply { postRotate((tile.rotationDeg % 360).toFloat()) }
+                    val rot = Bitmap.createBitmap(trimmed, 0, 0, trimmed.width, trimmed.height, m, true)
+                    if (rot != trimmed) trimmed.recycle()
+                    rot
+                } else trimmed
+
+                val r = idx / cols
+                val c = idx % cols
+                val cellX = margin + c * (cellW + spacing)
+                val cellY = margin + r * (cellH + spacing)
+                val cellRect = RectF(cellX, cellY, cellX + cellW, cellY + cellH)
+
+                val fitRect = if (template.isIdPreset) {
+                    val idW = min(cellW * 0.92f, w * 0.72f)
+                    val idH = min(cellH * 0.84f, idW / 1.586f)
+                    val cx = cellRect.centerX()
+                    val cy = cellRect.centerY()
+                    RectF(cx - idW / 2f, cy - idH / 2f, cx + idW / 2f, cy + idH / 2f)
+                } else {
+                    cellRect
+                }
+
+                // Apply per-tile user scale (0.5..1.5), clipped safely to the cell
+                val scale = tile.scale.coerceIn(0.45f, 1.55f)
+                val baseScale = min(fitRect.width() / finalBmp.width, fitRect.height() / finalBmp.height)
+                val dw = finalBmp.width * baseScale * scale
+                val dh = finalBmp.height * baseScale * scale
+                val dst = RectF(
+                    fitRect.centerX() - dw / 2f,
+                    fitRect.centerY() - dh / 2f,
+                    fitRect.centerX() + dw / 2f,
+                    fitRect.centerY() + dh / 2f
+                )
+
+                canvas.save()
+                canvas.clipRect(cellRect)
+                canvas.drawBitmap(finalBmp, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                canvas.restore()
+                if (drawFrame) {
+                    val frameRect = if (template.isIdPreset) fitRect else cellRect
+                    canvas.drawRoundRect(frameRect, 12f, 12f, framePaint)
+                }
+                if (template.isIdPreset && pageTiles.size <= 2) {
+                    canvas.drawText(if (idx == 0) "FRONT" else "BACK", fitRect.centerX(), fitRect.bottom + 36f, labelPaint)
+                }
+                finalBmp.recycle()
+            }
+
+            if (watermarkText.isNotBlank()) {
+                drawWatermarkOnCanvas(canvas, w.toFloat(), h.toFloat(), watermarkText, 0.14f, -30f)
+            }
+            out
+        }
+    }
+
+    /**
+     * Stitches multiple page bitmaps vertically into one crisp long JPEG image.
+     */
+    fun stitchLongImage(paths: List<String>, targetWidth: Int = 1240, gapPx: Int = 18): Bitmap? {
+        if (paths.isEmpty()) return null
+        val decoded = paths.mapNotNull { decodeSampled(it, targetWidth) }
+        if (decoded.isEmpty()) return null
+        val scaledHeights = decoded.map { bmp ->
+            ((bmp.height.toFloat() / max(1, bmp.width)) * targetWidth).roundToInt().coerceAtLeast(1)
+        }
+        val maxTotalHeight = 14000
+        var totalH = scaledHeights.sum() + gapPx * (decoded.size - 1)
+        val width = if (totalH > maxTotalHeight) {
+            val factor = maxTotalHeight.toFloat() / totalH
+            (targetWidth * factor).roundToInt().coerceAtLeast(480)
+        } else targetWidth
+        val heights = decoded.map { bmp ->
+            ((bmp.height.toFloat() / max(1, bmp.width)) * width).roundToInt().coerceAtLeast(1)
+        }
+        totalH = heights.sum() + gapPx * (decoded.size - 1)
+
+        val out = Bitmap.createBitmap(width, totalH.coerceAtMost(maxTotalHeight + 200), Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.WHITE)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        var y = 0
+        decoded.forEachIndexed { idx, bmp ->
+            val h = heights[idx]
+            if (y + h <= out.height) {
+                canvas.drawBitmap(bmp, null, RectF(0f, y.toFloat(), width.toFloat(), (y + h).toFloat()), paint)
+            }
+            y += h + gapPx
+            bmp.recycle()
         }
         return out
     }
