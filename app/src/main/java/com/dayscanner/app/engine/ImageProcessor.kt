@@ -26,14 +26,15 @@ import kotlin.math.roundToInt
 
 object ImageProcessor {
 
-    fun decodeSampled(path: String, maxDim: Int = 2200): Bitmap? {
+    fun decodeSampled(path: String, maxDim: Int = 3200): Bitmap? {
         val f = File(path)
         if (!f.exists()) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
-        while (max(bounds.outWidth / sample, bounds.outHeight / sample) > maxDim) {
+        val threshold = (maxDim * 1.35f).toInt()
+        while (max(bounds.outWidth / sample, bounds.outHeight / sample) > threshold) {
             sample *= 2
         }
         val opts = BitmapFactory.Options().apply {
@@ -44,7 +45,7 @@ object ImageProcessor {
         return applyExifOrientation(path, bmp)
     }
 
-    fun copyUriToFile(context: Context, uri: Uri, dest: File, maxDim: Int = 2400): Boolean {
+    fun copyUriToFile(context: Context, uri: Uri, dest: File, maxDim: Int = 3400): Boolean {
         return runCatching {
             val tmp = File(dest.parentFile, "${dest.name}.tmp")
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -53,7 +54,7 @@ object ImageProcessor {
             val bmp = decodeSampled(tmp.absolutePath, maxDim)
             tmp.delete()
             if (bmp != null) {
-                saveJpeg(bmp, dest, 92)
+                saveJpeg(bmp, dest, 95)
                 bmp.recycle()
                 true
             } else {
@@ -566,18 +567,18 @@ object ImageProcessor {
     ): List<Bitmap> {
         if (tiles.isEmpty()) return emptyList()
         val (w, h) = when (paperPreset) {
-            PageSizePreset.LETTER -> 1700 to 2200
-            PageSizePreset.LEGAL -> 1700 to 2800
-            else -> 1654 to 2339 // A4 @ 200 DPI
+            PageSizePreset.LETTER -> 2550 to 3300 // 300 DPI Letter
+            PageSizePreset.LEGAL -> 2550 to 4200  // 300 DPI Legal
+            else -> 2480 to 3508                  // 300 DPI A4
         }
         val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CBD5E1")
             style = Paint.Style.STROKE
-            strokeWidth = 2.5f
+            strokeWidth = 3.5f
         }
         val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#64748B")
-            textSize = 26f
+            textSize = 36f
             textAlign = Paint.Align.CENTER
         }
 
@@ -592,7 +593,7 @@ object ImageProcessor {
             canvas.drawColor(Color.WHITE)
 
             pageTiles.forEachIndexed { idx, tile ->
-                val raw = decodeSampled(tile.path, 1400) ?: return@forEachIndexed
+                val raw = decodeSampled(tile.path, 2400) ?: return@forEachIndexed
                 val trimmed = if (tile.autoTrim) {
                     val t = trimSolidBorders(raw)
                     if (t != raw) raw.recycle()

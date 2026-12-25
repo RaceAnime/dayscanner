@@ -73,12 +73,12 @@ enum class PageSizePreset(val id: String, val label: String, val widthPt: Int, v
 }
 
 enum class ExportQuality(val id: String, val label: String, val jpegQuality: Int, val maxDim: Int) {
-    HIGH("high", "High (Crisp)", 92, 2400),
-    BALANCED("balanced", "Balanced", 80, 1800),
-    SMALL("small", "Compact", 62, 1280);
+    HIGH("high", "Print HD (300 DPI)", 95, 3800),
+    BALANCED("balanced", "High", 90, 2600),
+    SMALL("small", "Compact", 78, 1800);
 
     companion object {
-        fun fromId(id: String): ExportQuality = entries.firstOrNull { it.id == id } ?: BALANCED
+        fun fromId(id: String): ExportQuality = entries.firstOrNull { it.id == id } ?: HIGH
     }
 }
 
@@ -123,7 +123,7 @@ data class AppSettings(
     val defaultFilter: DocFilter = DocFilter.MAGIC,
     val autoApplyFilter: Boolean = true,
     val defaultPageSize: PageSizePreset = PageSizePreset.A4,
-    val defaultQuality: ExportQuality = ExportQuality.BALANCED,
+    val defaultQuality: ExportQuality = ExportQuality.HIGH,
     val includePageNumbers: Boolean = false,
     val gridView: Boolean = true,
     val sortOrder: SortOrder = SortOrder.NEWEST,
@@ -132,7 +132,7 @@ data class AppSettings(
 
 data class ExportOptions(
     val pageSize: PageSizePreset = PageSizePreset.A4,
-    val quality: ExportQuality = ExportQuality.BALANCED,
+    val quality: ExportQuality = ExportQuality.HIGH,
     val addMargin: Boolean = true,
     val addPageNumbers: Boolean = false,
     val watermarkText: String = "",

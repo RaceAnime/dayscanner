@@ -45,23 +45,49 @@ object PdfEngine {
         try {
             val total = doc.pages.size
             doc.pages.forEachIndexed { index, scanPage ->
-                val bmp = ImageProcessor.decodeSampled(scanPage.processedPath, options.quality.maxDim)
-                    ?: return@forEachIndexed
+                val srcFile = File(scanPage.processedPath)
+                if (!srcFile.exists()) return@forEachIndexed
+
+                // Check image dimensions without losing quality
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(srcFile.absolutePath, bounds)
+                val imgW = bounds.outWidth
+                val imgH = bounds.outHeight
+                if (imgW <= 0 || imgH <= 0) return@forEachIndexed
+
+                // Lossless JPEG pass-through when HIGH quality is selected and image
+                // already fits within maxDim — eliminates double JPEG compression so
+                // fine text stays razor sharp!
+                val isJpeg = srcFile.extension.equals("jpg", ignoreCase = true) ||
+                    srcFile.extension.equals("jpeg", ignoreCase = true)
+                val passThrough = options.quality == com.dayscanner.app.data.ExportQuality.HIGH &&
+                    isJpeg &&
+                    maxOf(imgW, imgH) <= options.quality.maxDim
+
+                val pdImg = if (passThrough) {
+                    FileInputStream(srcFile).use { fis -> JPEGFactory.createFromStream(pdf, fis) }
+                } else {
+                    val bmp = ImageProcessor.decodeSampled(srcFile.absolutePath, options.quality.maxDim)
+                        ?: return@forEachIndexed
+                    val created = JPEGFactory.createFromImage(pdf, bmp, options.quality.jpegQuality / 100f)
+                    bmp.recycle()
+                    created
+                }
+
                 val rect = when (options.pageSize) {
-                    PageSizePreset.FIT -> PDRectangle(bmp.width.toFloat(), bmp.height.toFloat())
+                    PageSizePreset.FIT -> PDRectangle(pdImg.width.toFloat(), pdImg.height.toFloat())
                     else -> PDRectangle(options.pageSize.widthPt.toFloat(), options.pageSize.heightPt.toFloat())
                 }
                 val page = PDPage(rect)
                 pdf.addPage(page)
 
-                val pdImg = JPEGFactory.createFromImage(pdf, bmp, options.quality.jpegQuality / 100f)
-                val margin = if (options.addMargin && options.pageSize != PageSizePreset.FIT) 28f else 0f
+                val margin = if (options.addMargin && options.pageSize != PageSizePreset.FIT) 22f else 0f
                 val bottomReserve = if (options.addPageNumbers && options.pageSize != PageSizePreset.FIT) 18f else 0f
                 val availW = rect.width - margin * 2
                 val availH = rect.height - margin * 2 - bottomReserve
-                val scale = min(availW / bmp.width, availH / bmp.height)
-                val drawW = bmp.width * scale
-                val drawH = bmp.height * scale
+                val scale = min(availW / pdImg.width, availH / pdImg.height)
+                val drawW = pdImg.width * scale
+                val drawH = pdImg.height * scale
                 val x = (rect.width - drawW) / 2f
                 val y = bottomReserve + (availH - drawH) / 2f + margin
 
@@ -103,7 +129,6 @@ object PdfEngine {
                         cs.endText()
                     }
                 }
-                bmp.recycle()
             }
 
             if (options.password.isNotBlank()) {

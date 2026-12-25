@@ -192,14 +192,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val pageId = UUID.randomUUID().toString()
                     val origFile = repo.newPageFile(docId, pageId, "orig")
                     val procFile = repo.newPageFile(docId, pageId, "proc")
-                    if (!ImageProcessor.copyUriToFile(appContext(), uri, origFile)) return@mapNotNull null
+                    if (!ImageProcessor.copyUriToFile(appContext(), uri, origFile, 3400)) return@mapNotNull null
                     if (defaultFilter == DocFilter.ORIGINAL) {
                         origFile.copyTo(procFile, overwrite = true)
                     } else {
-                        val bmp = ImageProcessor.decodeSampled(origFile.absolutePath, 2200)
+                        val bmp = ImageProcessor.decodeSampled(origFile.absolutePath, 3200)
                         if (bmp != null) {
                             val filtered = ImageProcessor.applyTransformAndFilter(bmp, defaultFilter)
-                            ImageProcessor.saveJpeg(filtered, procFile, 90)
+                            ImageProcessor.saveJpeg(filtered, procFile, 94)
                             if (filtered != bmp) filtered.recycle()
                             bmp.recycle()
                         } else {
@@ -583,13 +583,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = true, busyMessage = "Applying ${filter.label} to all pages…") }
             withContext(Dispatchers.IO) {
                 val updatedPages = doc.pages.map { page ->
-                    val orig = ImageProcessor.decodeSampled(page.originalPath, 2200)
+                    val orig = ImageProcessor.decodeSampled(page.originalPath, 3000)
                     if (orig != null) {
                         val out = ImageProcessor.applyTransformAndFilter(
                             orig, filter, page.rotation, page.brightness, page.contrast
                         )
                         val dest = repo.newPageFile(docId, page.id, "proc_${System.currentTimeMillis()}")
-                        ImageProcessor.saveJpeg(out, dest, 90)
+                        ImageProcessor.saveJpeg(out, dest, 94)
                         if (out != orig) out.recycle()
                         orig.recycle()
                         if (page.processedPath != page.originalPath) File(page.processedPath).delete()
@@ -621,10 +621,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, busyMessage = "Enhancing page…") }
             withContext(Dispatchers.IO) {
-                val orig = ImageProcessor.decodeSampled(page.originalPath, 2200) ?: return@withContext
+                val orig = ImageProcessor.decodeSampled(page.originalPath, 3000) ?: return@withContext
                 val out = ImageProcessor.applyTransformAndFilter(orig, filter, rotation, brightness, contrast)
                 val dest = repo.newPageFile(docId, pageId, "proc_${System.currentTimeMillis()}")
-                ImageProcessor.saveJpeg(out, dest, 90)
+                ImageProcessor.saveJpeg(out, dest, 94)
                 if (out != orig) out.recycle()
                 orig.recycle()
                 if (page.processedPath != page.originalPath) File(page.processedPath).delete()
@@ -654,7 +654,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, busyMessage = "Straightening page…") }
             withContext(Dispatchers.IO) {
-                val orig = ImageProcessor.decodeSampled(page.originalPath, 2200) ?: return@withContext
+                val orig = ImageProcessor.decodeSampled(page.originalPath, 3000) ?: return@withContext
                 val rotated = if (page.rotation % 360 != 0) {
                     val m = android.graphics.Matrix().apply { postRotate(page.rotation.toFloat()) }
                     val r = Bitmap.createBitmap(orig, 0, 0, orig.width, orig.height, m, true)
@@ -778,15 +778,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, busyMessage = "Placing signature…") }
             withContext(Dispatchers.IO) {
-                val base = ImageProcessor.decodeSampled(page.processedPath, 2200) ?: return@withContext
-                val sig = ImageProcessor.decodeSampled(sigPath, 1000) ?: run {
+                val base = ImageProcessor.decodeSampled(page.processedPath, 3200) ?: return@withContext
+                val sig = ImageProcessor.decodeSampled(sigPath, 1200) ?: run {
                     base.recycle(); return@withContext
                 }
                 val stamped = ImageProcessor.stampSignature(base, sig, centerX, centerY, widthFrac, rotationDeg)
                 val newOrig = repo.newPageFile(docId, pageId, "orig_s_${System.currentTimeMillis()}")
                 val newProc = repo.newPageFile(docId, pageId, "proc_s_${System.currentTimeMillis()}")
-                ImageProcessor.saveJpeg(stamped, newOrig, 92)
-                ImageProcessor.saveJpeg(stamped, newProc, 90)
+                ImageProcessor.saveJpeg(stamped, newOrig, 95)
+                ImageProcessor.saveJpeg(stamped, newProc, 94)
                 base.recycle(); sig.recycle(); stamped.recycle()
                 File(page.originalPath).delete()
                 if (page.processedPath != page.originalPath) File(page.processedPath).delete()
@@ -817,7 +817,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val paths = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
                     val dest = File(repo.cameraCacheDir, "tile_${System.currentTimeMillis()}_${UUID.randomUUID()}.jpg")
-                    if (ImageProcessor.copyUriToFile(appContext(), uri, dest, 1600)) dest.absolutePath else null
+                    if (ImageProcessor.copyUriToFile(appContext(), uri, dest, 2600)) dest.absolutePath else null
                 }
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
@@ -853,7 +853,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val pid = UUID.randomUUID().toString()
                     val orig = repo.newPageFile(id, pid, "orig")
                     val proc = repo.newPageFile(id, pid, "proc")
-                    ImageProcessor.saveJpeg(bmp, orig, 92)
+                    ImageProcessor.saveJpeg(bmp, orig, 95)
                     orig.copyTo(proc, overwrite = true)
                     bmp.recycle()
                     ScanPage(id = pid, originalPath = orig.absolutePath, processedPath = proc.absolutePath)
@@ -912,7 +912,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) {
                 val updatedPages = doc.pages.map { page ->
                     if (page.id !in targets) return@map page
-                    val orig = ImageProcessor.decodeSampled(page.originalPath, 2200) ?: return@map page
+                    val orig = ImageProcessor.decodeSampled(page.originalPath, 3000) ?: return@map page
                     val workingOrig = if (autoTrim) {
                         val trimmed = ImageProcessor.trimSolidBorders(orig)
                         if (trimmed != orig) orig.recycle()
@@ -925,11 +925,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     val newOrigFile = if (autoTrim) {
                         repo.newPageFile(docId, page.id, "orig_t_${System.currentTimeMillis()}").also {
-                            ImageProcessor.saveJpeg(workingOrig, it, 92)
+                            ImageProcessor.saveJpeg(workingOrig, it, 95)
                         }
                     } else null
                     val newProcFile = repo.newPageFile(docId, page.id, "proc_${System.currentTimeMillis()}")
-                    ImageProcessor.saveJpeg(processed, newProcFile, 90)
+                    ImageProcessor.saveJpeg(processed, newProcFile, 94)
                     if (processed != workingOrig) processed.recycle()
                     workingOrig.recycle()
                     if (page.processedPath != page.originalPath) File(page.processedPath).delete()
