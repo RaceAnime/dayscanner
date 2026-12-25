@@ -430,24 +430,30 @@ object ImageProcessor {
     }
 
     /**
-     * Stamps a transparent PNG signature onto a page bitmap at normalized coordinates (0..1).
+     * Stamps a transparent PNG signature onto a page bitmap at normalized coordinates (0..1)
+     * with exact width fraction and optional rotation angle.
      */
     fun stampSignature(
         page: Bitmap,
         signature: Bitmap,
         centerXNorm: Float,
         centerYNorm: Float,
-        widthFraction: Float
+        widthFraction: Float,
+        rotationDeg: Float = 0f
     ): Bitmap {
         val out = page.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(out)
-        val drawW = (page.width * widthFraction).coerceIn(60f, page.width * 0.9f)
+        val drawW = (page.width * widthFraction).coerceIn(40f, page.width * 0.92f)
         val aspect = signature.height.toFloat() / max(1, signature.width)
         val drawH = drawW * aspect
         val cx = centerXNorm * page.width
         val cy = centerYNorm * page.height
-        val dst = RectF(cx - drawW / 2f, cy - drawH / 2f, cx + drawW / 2f, cy + drawH / 2f)
+        val dst = RectF(-drawW / 2f, -drawH / 2f, drawW / 2f, drawH / 2f)
+        canvas.save()
+        canvas.translate(cx, cy)
+        if (rotationDeg != 0f) canvas.rotate(rotationDeg)
         canvas.drawBitmap(signature, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        canvas.restore()
         return out
     }
 

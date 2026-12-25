@@ -375,17 +375,25 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                     }
                 }
                 is AppRoute.Signature -> {
+                    val targetPagePath = if (r.attachDocId != null && r.attachPageId != null) {
+                        state.documents.firstOrNull { it.id == r.attachDocId }
+                            ?.pages?.firstOrNull { it.id == r.attachPageId }
+                            ?.processedPath
+                    } else null
                     SignatureScreen(
                         signatures = state.signatures,
-                        attachMode = r.attachDocId != null && r.attachPageId != null,
+                        attachMode = r.attachDocId != null && r.attachPageId != null && targetPagePath != null,
+                        targetPagePath = targetPagePath,
                         onBack = {
                             if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
                             else vm.navigate(AppRoute.Home)
                         },
-                        onSaveNew = { name, bmp -> vm.saveSignature(name, bmp, r.attachDocId, r.attachPageId) },
-                        onUseExisting = { sig ->
+                        onSaveNew = { name, bmp, onSaved ->
+                            vm.saveSignature(name, bmp, r.attachDocId, r.attachPageId, onSaved)
+                        },
+                        onApplyPlaced = { sigPath, cx, cy, wf, rot ->
                             if (r.attachDocId != null && r.attachPageId != null) {
-                                vm.stampSignatureOnPage(r.attachDocId, r.attachPageId, sig.path, 0.72f, 0.84f, 0.34f)
+                                vm.stampSignatureOnPage(r.attachDocId, r.attachPageId, sigPath, cx, cy, wf, rot)
                                 vm.navigate(AppRoute.DocDetail(r.attachDocId))
                             }
                         },

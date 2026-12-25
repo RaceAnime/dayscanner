@@ -722,7 +722,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveSignature(name: String, bitmap: Bitmap, attachDocId: String?, attachPageId: String?) {
+    fun saveSignature(
+        name: String,
+        bitmap: Bitmap,
+        attachDocId: String?,
+        attachPageId: String?,
+        onSaved: ((SignatureAsset) -> Unit)? = null
+    ) {
         viewModelScope.launch {
             val sigId = UUID.randomUUID().toString()
             val file = withContext(Dispatchers.IO) {
@@ -739,8 +745,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(signatures = newSigs) }
             withContext(Dispatchers.IO) { repo.saveSignatures(newSigs) }
             toast("Signature saved")
-            if (attachDocId != null && attachPageId != null) {
-                stampSignatureOnPage(attachDocId, attachPageId, asset.path, 0.72f, 0.84f, 0.34f)
+            if (onSaved != null) {
+                onSaved(asset)
+            } else if (attachDocId != null && attachPageId != null) {
+                stampSignatureOnPage(attachDocId, attachPageId, asset.path, 0.72f, 0.84f, 0.34f, 0f)
                 navigate(AppRoute.DocDetail(attachDocId))
             }
         }
@@ -762,7 +770,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sigPath: String,
         centerX: Float,
         centerY: Float,
-        widthFrac: Float
+        widthFrac: Float,
+        rotationDeg: Float = 0f
     ) {
         val doc = getDocument(docId) ?: return
         val page = doc.pages.firstOrNull { it.id == pageId } ?: return
@@ -773,7 +782,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val sig = ImageProcessor.decodeSampled(sigPath, 1000) ?: run {
                     base.recycle(); return@withContext
                 }
-                val stamped = ImageProcessor.stampSignature(base, sig, centerX, centerY, widthFrac)
+                val stamped = ImageProcessor.stampSignature(base, sig, centerX, centerY, widthFrac, rotationDeg)
                 val newOrig = repo.newPageFile(docId, pageId, "orig_s_${System.currentTimeMillis()}")
                 val newProc = repo.newPageFile(docId, pageId, "proc_s_${System.currentTimeMillis()}")
                 ImageProcessor.saveJpeg(stamped, newOrig, 92)
