@@ -23,7 +23,8 @@ enum class CollageTemplate(
     val label: String,
     val cols: Int,
     val rows: Int,
-    val isIdPreset: Boolean = false
+    val isIdPreset: Boolean = false,
+    val isFreeform: Boolean = false
 ) {
     ID_CARD("id_card", "ID Card", 1, 2, isIdPreset = true),
     GRID_2X1("2x1", "2×1", 1, 2),
@@ -31,19 +32,32 @@ enum class CollageTemplate(
     GRID_3X1("3x1", "3×1", 1, 3),
     GRID_2X2("2x2", "2×2", 2, 2),
     GRID_2X3("2x3", "2×3", 2, 3),
-    GRID_3X2("3x2", "3×2", 2, 3), // 3 rows x 2 cols = matches CamScanner 3x2 sheet!
+    GRID_3X2("3x2", "3×2", 2, 3), // 3 rows x 2 cols
     GRID_3X3("3x3", "3×3", 3, 3),
-    GRID_8X1("8x1", "8×1", 2, 4);
+    GRID_8X1("8x1", "8×1", 2, 4),
+    FREE("free", "Free", 2, 2, isFreeform = true);
 
     val perPage: Int get() = cols * rows
 }
 
+/**
+ * Interactive freeform collage item positioned in normalized (0..1) sheet
+ * coordinates. Every item can be freely dragged, corner-resized, rotated 90°,
+ * trimmed, and moved between pages — rendered identically onto the output PDF/JPEG.
+ */
 data class CollageTile(
     val id: String = UUID.randomUUID().toString(),
     val path: String,
     val rotationDeg: Int = 0,
-    val scale: Float = 1.0f,     // 0.5..1.5 adjustable per image
+    val scale: Float = 1.0f,
     val autoTrim: Boolean = false,
+    val pageIndex: Int = 0,
+    val centerX: Float = 0.5f,   // normalized 0..1 on paper
+    val centerY: Float = 0.5f,   // normalized 0..1 on paper
+    val boxW: Float = 0.42f,     // normalized width fraction of paper
+    val boxH: Float = 0.28f,     // normalized height fraction of paper
+    val aspect: Float = 1.4f,    // natural w/h after trim & rotation
+    val zOrder: Int = 0,
     val sourceUri: String? = null
 )
 

@@ -528,8 +528,28 @@ object ImageProcessor {
     }
 
     /**
-     * Multi-page Smart Collage composer with per-tile rotation, scale, auto-trim,
-     * paper preset, optional border frame, and optional watermark.
+     * Computes an image's natural aspect ratio (width / height) after optional
+     * border trimming and rotation, so freeform collage tiles fit tightly with
+     * zero distortion or wasted whitespace.
+     */
+    fun computeAspect(path: String, autoTrim: Boolean, rotationDeg: Int): Float {
+        val bmp = decodeSampled(path, 512) ?: return 1.4f
+        val trimmed = if (autoTrim) {
+            val t = trimSolidBorders(bmp)
+            if (t != bmp) bmp.recycle()
+            t
+        } else bmp
+        val w = trimmed.width.toFloat().coerceAtLeast(1f)
+        val h = trimmed.height.toFloat().coerceAtLeast(1f)
+        trimmed.recycle()
+        return if (rotationDeg % 180 != 0) (h / w).coerceIn(0.25f, 4f) else (w / h).coerceIn(0.25f, 4f)
+    }
+
+    /**
+     * Multi-page WYSIWYG Smart Collage composer: renders each tile using its
+     * exact normalized (centerX, centerY, boxW, boxH, rotationDeg, autoTrim, zOrder)
+     * coordinates on A4 / Letter / Legal paper so output matches the interactive
+     * canvas pixel-for-pixel.
      */
     fun composeSmartCollagePages(
         tiles: List<CollageTile>,
@@ -544,15 +564,6 @@ object ImageProcessor {
             PageSizePreset.LEGAL -> 1700 to 2800
             else -> 1654 to 2339 // A4 @ 200 DPI
         }
-        val cols = template.cols
-        val rows = template.rows
-        val perPage = template.perPage
-        val chunks = tiles.chunked(perPage)
-        val margin = 64f
-        val spacing = if (cols >= 3 || rows >= 3) 28f else 40f
-        val cellW = (w - margin * 2 - spacing * (cols - 1)) / cols
-        val cellH = (h - margin * 2 - spacing * (rows - 1)) / rows
-
         val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CBD5E1")
             style = Paint.Style.STROKE
@@ -564,7 +575,12 @@ object ImageProcessor {
             textAlign = Paint.Align.CENTER
         }
 
-        return chunks.map { pageTiles ->
+        val grouped = tiles.groupBy { it.pageIndex }.toSortedMap()
+        val pageEntries = grouped.values.filter { it.isNotEmpty() }
+        if (pageEntries.isEmpty()) return emptyList()
+
+        return pageEntries.map { rawPageTiles ->
+            val pageTiles = rawPageTiles.sortedBy { it.zOrder }
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             canvas.drawColor(Color.WHITE)
@@ -583,44 +599,18 @@ object ImageProcessor {
                     rot
                 } else trimmed
 
-                val r = idx / cols
-                val c = idx % cols
-                val cellX = margin + c * (cellW + spacing)
-                val cellY = margin + r * (cellH + spacing)
-                val cellRect = RectF(cellX, cellY, cellX + cellW, cellY + cellH)
+                val dw = (tile.boxW * w).coerceAtLeast(24f)
+                val dh = (tile.boxH * h).coerceAtLeast(24f)
+                val cx = tile.centerX * w
+                val cy = tile.centerY * h
+                val dst = RectF(cx - dw / 2f, cy - dh / 2f, cx + dw / 2f, cy + dh / 2f)
 
-                val fitRect = if (template.isIdPreset) {
-                    val idW = min(cellW * 0.92f, w * 0.72f)
-                    val idH = min(cellH * 0.84f, idW / 1.586f)
-                    val cx = cellRect.centerX()
-                    val cy = cellRect.centerY()
-                    RectF(cx - idW / 2f, cy - idH / 2f, cx + idW / 2f, cy + idH / 2f)
-                } else {
-                    cellRect
-                }
-
-                // Apply per-tile user scale (0.5..1.5), clipped safely to the cell
-                val scale = tile.scale.coerceIn(0.45f, 1.55f)
-                val baseScale = min(fitRect.width() / finalBmp.width, fitRect.height() / finalBmp.height)
-                val dw = finalBmp.width * baseScale * scale
-                val dh = finalBmp.height * baseScale * scale
-                val dst = RectF(
-                    fitRect.centerX() - dw / 2f,
-                    fitRect.centerY() - dh / 2f,
-                    fitRect.centerX() + dw / 2f,
-                    fitRect.centerY() + dh / 2f
-                )
-
-                canvas.save()
-                canvas.clipRect(cellRect)
-                canvas.drawBitmap(finalBmp, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-                canvas.restore()
+                drawBitmapFit(canvas, finalBmp, dst)
                 if (drawFrame) {
-                    val frameRect = if (template.isIdPreset) fitRect else cellRect
-                    canvas.drawRoundRect(frameRect, 12f, 12f, framePaint)
+                    canvas.drawRoundRect(dst, 10f, 10f, framePaint)
                 }
                 if (template.isIdPreset && pageTiles.size <= 2) {
-                    canvas.drawText(if (idx == 0) "FRONT" else "BACK", fitRect.centerX(), fitRect.bottom + 36f, labelPaint)
+                    canvas.drawText(if (idx == 0) "FRONT" else "BACK", dst.centerX(), dst.bottom + 34f, labelPaint)
                 }
                 finalBmp.recycle()
             }
