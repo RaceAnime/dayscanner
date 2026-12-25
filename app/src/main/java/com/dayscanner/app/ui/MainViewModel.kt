@@ -368,6 +368,188 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         })
     }
 
+    /**
+     * Moves one or multiple selected pages together (preserving relative order)
+     * so they land cleanly at [targetIndex] in the document.
+     */
+    fun moveSelectedPagesTo(docId: String, selectedIds: Set<String>, targetIndex: Int) {
+        val doc = getDocument(docId) ?: return
+        if (selectedIds.isEmpty()) return
+        val moving = doc.pages.filter { it.id in selectedIds }
+        if (moving.isEmpty() || moving.size == doc.pages.size) return
+
+        // If moving forward, insert after target; if backward, insert before target.
+        val firstSelectedIdx = doc.pages.indexOfFirst { it.id in selectedIds }
+        val clampedTarget = targetIndex.coerceIn(0, doc.pages.size - 1)
+        val takeCount = if (clampedTarget > firstSelectedIdx) clampedTarget + 1 else clampedTarget
+        val insertAt = doc.pages.take(takeCount).count { it.id !in selectedIds }
+        val remaining = doc.pages.filterNot { it.id in selectedIds }.toMutableList()
+        val finalIdx = insertAt.coerceIn(0, remaining.size)
+        remaining.addAll(finalIdx, moving)
+
+        if (remaining == doc.pages) return
+        persistDocs(_state.value.documents.map {
+            if (it.id == docId) it.copy(pages = remaining, updatedAt = System.currentTimeMillis()) else it
+        })
+    }
+
+    /**
+     * Shifts the selected pages together by 1 step left/right, or to Start/End.
+     */
+    fun shiftSelectedPages(docId: String, selectedIds: Set<String>, direction: String) {
+        val doc = getDocument(docId) ?: return
+        if (selectedIds.isEmpty()) return
+        val pages = doc.pages
+        val moving = pages.filter { it.id in selectedIds }
+        if (moving.isEmpty() || moving.size == pages.size) return
+
+        val reordered = when (direction) {
+            "start" -> moving + pages.filterNot { it.id in selectedIds }
+            "end" -> pages.filterNot { it.id in selectedIds } + moving
+            "left" -> {
+                val list = pages.toMutableList()
+                for (i in 1 until list.size) {
+                    if (list[i].id in selectedIds && list[i - 1].id !in selectedIds) {
+                        val tmp = list[i - 1]
+                        list[i - 1] = list[i]
+                        list[i] = tmp
+                    }
+                }
+                list
+            }
+            "right" -> {
+                val list = pages.toMutableList()
+                for (i in list.size - 2 downTo 0) {
+                    if (list[i].id in selectedIds && list[i + 1].id !in selectedIds) {
+                        val tmp = list[i + 1]
+                        list[i + 1] = list[i]
+                        list[i] = tmp
+                    }
+                }
+                list
+            }
+            else -> pages
+        }
+        if (reordered == pages) return
+        persistDocs(_state.value.documents.map {
+            if (it.id == docId) it.copy(pages = reordered, updatedAt = System.currentTimeMillis()) else it
+        })
+    }
+
+    /**
+     * Splits any external PDF into Odd (1,3,5…) and Even (2,4,6… or reversed) PDFs
+     * for one-tap manual duplex book printing.
+     * action: "save_both", "print_odd", "print_even"
+     */
+    fun splitPdfOddEven(uri: Uri, baseName: String, reverseEven: Boolean, action: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Preparing Odd / Even book split…") }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val count = PdfEngine.getPdfPageCount(appContext(), uri)
+                    if (count <= 0) error("Could not read PDF pages")
+                    val oddIdx = (0 until count).filter { it % 2 == 0 } // 1-based odd: 1,3,5…
+                    val evenRaw = (0 until count).filter { it % 2 == 1 } // 1-based even: 2,4,6…
+                    val evenIdx = if (reverseEven) evenRaw.reversed() else evenRaw
+                    val cleanName = baseName.ifBlank { "Book" }
+                    val oddFile = File(repo.exportsDir, safeFileName("${cleanName}_ODD", "pdf"))
+                    val evenFile = File(repo.exportsDir, safeFileName("${cleanName}_EVEN", "pdf"))
+
+                    when (action) {
+                        "print_odd" -> {
+                            PdfEngine.splitPdf(appContext(), uri, oddIdx, oddFile, preserveOrder = true)
+                            oddFile to null
+                        }
+                        "print_even" -> {
+                            if (evenIdx.isEmpty()) error("PDF only has 1 page (no even pages)")
+                            PdfEngine.splitPdf(appContext(), uri, evenIdx, evenFile, preserveOrder = true)
+                            null to evenFile
+                        }
+                        else -> {
+                            PdfEngine.splitPdf(appContext(), uri, oddIdx, oddFile, preserveOrder = true)
+                            PdfEngine.saveToDownloads(appContext(), oddFile, oddFile.name, "application/pdf")
+                            if (evenIdx.isNotEmpty()) {
+                                PdfEngine.splitPdf(appContext(), uri, evenIdx, evenFile, preserveOrder = true)
+                                PdfEngine.saveToDownloads(appContext(), evenFile, evenFile.name, "application/pdf")
+                            }
+                            oddFile to (evenFile.takeIf { evenIdx.isNotEmpty() })
+                        }
+                    }
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            result.onSuccess { (odd, even) ->
+                when (action) {
+                    "print_odd" -> odd?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
+                    "print_even" -> even?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
+                    else -> {
+                        val msg = if (even != null) "Saved ODD & EVEN PDFs to Downloads/Dayscanner"
+                        else "Saved ODD PDF to Downloads/Dayscanner"
+                        toast(msg)
+                    }
+                }
+            }.onFailure { toast("Book split failed: ${it.localizedMessage ?: "error"}") }
+        }
+    }
+
+    /**
+     * Splits an open Dayscanner document into Odd / Even PDFs for manual duplex book printing.
+     * action: "save_both", "print_odd", "print_even"
+     */
+    fun splitDocOddEven(docId: String, reverseEven: Boolean, action: String) {
+        val doc = getDocument(docId) ?: return
+        if (doc.pages.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Splitting Odd / Even pages…") }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val oddPages = doc.pages.filterIndexed { i, _ -> i % 2 == 0 }
+                    val evenRaw = doc.pages.filterIndexed { i, _ -> i % 2 == 1 }
+                    val evenPages = if (reverseEven) evenRaw.reversed() else evenRaw
+                    val opts = ExportOptions(
+                        pageSize = _state.value.settings.defaultPageSize,
+                        quality = _state.value.settings.defaultQuality
+                    )
+                    val oddFile = File(repo.exportsDir, safeFileName("${doc.title}_ODD", "pdf"))
+                    val evenFile = File(repo.exportsDir, safeFileName("${doc.title}_EVEN", "pdf"))
+
+                    when (action) {
+                        "print_odd" -> {
+                            PdfEngine.exportDocumentToPdf(doc.copy(pages = oddPages), opts, oddFile)
+                            oddFile to null
+                        }
+                        "print_even" -> {
+                            if (evenPages.isEmpty()) error("Only 1 page (no even pages)")
+                            PdfEngine.exportDocumentToPdf(doc.copy(pages = evenPages), opts, evenFile)
+                            null to evenFile
+                        }
+                        else -> {
+                            PdfEngine.exportDocumentToPdf(doc.copy(pages = oddPages), opts, oddFile)
+                            PdfEngine.saveToDownloads(appContext(), oddFile, oddFile.name, "application/pdf")
+                            if (evenPages.isNotEmpty()) {
+                                PdfEngine.exportDocumentToPdf(doc.copy(pages = evenPages), opts, evenFile)
+                                PdfEngine.saveToDownloads(appContext(), evenFile, evenFile.name, "application/pdf")
+                            }
+                            oddFile to (evenFile.takeIf { evenPages.isNotEmpty() })
+                        }
+                    }
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            result.onSuccess { (odd, even) ->
+                when (action) {
+                    "print_odd" -> odd?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
+                    "print_even" -> even?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
+                    else -> {
+                        val msg = if (even != null) "Saved ODD & EVEN PDFs to Downloads/Dayscanner"
+                        else "Saved ODD PDF to Downloads/Dayscanner"
+                        toast(msg)
+                    }
+                }
+            }.onFailure { toast("Book split failed: ${it.localizedMessage ?: "error"}") }
+        }
+    }
+
     fun deletePage(docId: String, pageId: String) {
         val doc = getDocument(docId) ?: return
         val removed = doc.pages.firstOrNull { it.id == pageId }

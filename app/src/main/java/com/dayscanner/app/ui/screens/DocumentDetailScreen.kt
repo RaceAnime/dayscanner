@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,9 +26,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
@@ -44,8 +49,11 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.FirstPage
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.LastPage
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Print
@@ -60,10 +68,12 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,8 +81,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +115,9 @@ fun DocumentDetailScreen(
     onDeletePage: (String) -> Unit,
     onDeletePages: (Set<String>) -> Unit,
     onMovePage: (Int, Int) -> Unit,
+    onMoveSelectedTo: (Set<String>, Int) -> Unit,
+    onShiftSelected: (Set<String>, String) -> Unit,
+    onSplitOddEven: (Boolean, String) -> Unit,
     onBatchTransform: (Set<String>, DocFilter?, Int, Boolean) -> Unit,
     onOpenCollage: (List<String>) -> Unit,
     onRename: (String) -> Unit,
@@ -126,7 +142,14 @@ fun DocumentDetailScreen(
     var showMoveFolder by remember { mutableStateOf(false) }
     var showBatchEdit by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
+    var showBookSplit by remember { mutableStateOf(false) }
+    var reverseEven by remember { mutableStateOf(true) }
     var confirmDeleteDoc by remember { mutableStateOf(false) }
+
+    val gridState = rememberLazyGridState()
+    var draggingPageId by remember { mutableStateOf<String?>(null) }
+    var dragFinger by remember { mutableStateOf(Offset.Zero) }
+    var dropTargetIdx by remember { mutableIntStateOf(-1) }
 
     val currentIdx = pagerState.currentPage.coerceIn(0, (doc.pages.size - 1).coerceAtLeast(0))
     val currentPage = doc.pages.getOrNull(currentIdx)
@@ -224,6 +247,11 @@ fun DocumentDetailScreen(
                             onClick = { menuOpen = false; onSaveToGallery(emptySet()) }
                         )
                         DropdownMenuItem(
+                            text = { Text("Book Split: Odd & Even") },
+                            leadingIcon = { Icon(Icons.Rounded.MenuBook, null, tint = DayColors.CyanPrimary) },
+                            onClick = { menuOpen = false; showBookSplit = true }
+                        )
+                        DropdownMenuItem(
                             text = { Text("Export PDF / Lock / Watermark") },
                             leadingIcon = { Icon(Icons.Rounded.PictureAsPdf, null) },
                             onClick = { menuOpen = false; onExportPdf() }
@@ -255,17 +283,73 @@ fun DocumentDetailScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        // Main view: Multi-Page Grid OR Swipeable Pager
+        // Main view: Multi-Page Grid (with multi-page drag & drop reorder!) OR Swipeable Pager
         if (gridMode) {
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = 116.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 12.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .pointerInput(doc.pages, selectMode, selectedIds) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { startOffset ->
+                                val hit = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                                    startOffset.x >= info.offset.x &&
+                                        startOffset.x <= info.offset.x + info.size.width &&
+                                        startOffset.y >= info.offset.y &&
+                                        startOffset.y <= info.offset.y + info.size.height
+                                }
+                                if (hit != null && hit.index in doc.pages.indices) {
+                                    val hitPage = doc.pages[hit.index]
+                                    draggingPageId = hitPage.id
+                                    dropTargetIdx = hit.index
+                                    dragFinger = startOffset
+                                    if (!selectMode) {
+                                        selectMode = true
+                                        selectedIds = setOf(hitPage.id)
+                                    } else if (hitPage.id !in selectedIds) {
+                                        selectedIds = selectedIds + hitPage.id
+                                    }
+                                }
+                            },
+                            onDrag = { change, dragAmount ->
+                                if (draggingPageId != null) {
+                                    change.consume()
+                                    dragFinger += dragAmount
+                                    val over = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                                        dragFinger.x >= info.offset.x &&
+                                            dragFinger.x <= info.offset.x + info.size.width &&
+                                            dragFinger.y >= info.offset.y &&
+                                            dragFinger.y <= info.offset.y + info.size.height
+                                    }
+                                    if (over != null && over.index in doc.pages.indices) {
+                                        dropTargetIdx = over.index
+                                    }
+                                }
+                            },
+                            onDragEnd = {
+                                val target = dropTargetIdx
+                                if (draggingPageId != null && target in doc.pages.indices) {
+                                    val moveSet = if (selectedIds.isNotEmpty()) selectedIds else setOf(draggingPageId!!)
+                                    onMoveSelectedTo(moveSet, target)
+                                }
+                                draggingPageId = null
+                                dropTargetIdx = -1
+                            },
+                            onDragCancel = {
+                                draggingPageId = null
+                                dropTargetIdx = -1
+                            }
+                        )
+                    }
             ) {
                 itemsIndexed(doc.pages, key = { _, p -> p.id }) { idx, page ->
                     val isSel = page.id in selectedIds
+                    val isDropTarget = draggingPageId != null && idx == dropTargetIdx
+                    val isBeingDragged = draggingPageId != null && isSel
                     val tb = remember(page.processedPath) {
                         BitmapFactory.Options().apply { inSampleSize = 4 }.let {
                             BitmapFactory.decodeFile(page.processedPath, it)
@@ -274,29 +358,30 @@ fun DocumentDetailScreen(
                     GlassCard(
                         shape = RoundedCornerShape(16.dp),
                         strong = true,
-                        elevation = 4.dp,
+                        elevation = if (isDropTarget) 10.dp else 4.dp,
                         contentPadding = PaddingValues(5.dp),
                         modifier = Modifier
                             .aspectRatio(0.76f)
+                            .graphicsLayer {
+                                alpha = if (isBeingDragged) 0.55f else 1f
+                                scaleX = if (isDropTarget) 1.05f else 1f
+                                scaleY = if (isDropTarget) 1.05f else 1f
+                            }
                             .border(
-                                width = if (isSel) 2.5.dp else 0.dp,
-                                color = if (isSel) DayColors.CyanPrimary else Color.Transparent,
+                                width = if (isDropTarget) 3.dp else if (isSel) 2.5.dp else 0.dp,
+                                color = if (isDropTarget) Color(0xFF00C2D1)
+                                else if (isSel) DayColors.CyanPrimary
+                                else Color.Transparent,
                                 shape = RoundedCornerShape(16.dp)
                             )
-                            .combinedClickable(
-                                onClick = {
-                                    if (selectMode) {
-                                        toggleSelect(page.id)
-                                    } else {
-                                        gridMode = false
-                                        scope.launch { pagerState.scrollToPage(idx) }
-                                    }
-                                },
-                                onLongClick = {
-                                    selectMode = true
+                            .clickable {
+                                if (selectMode) {
                                     toggleSelect(page.id)
+                                } else {
+                                    gridMode = false
+                                    scope.launch { pagerState.scrollToPage(idx) }
                                 }
-                            )
+                            }
                     ) {
                         Box(modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(11.dp)).background(Color(0xFFF3F8FA))) {
                             if (tb != null) {
@@ -336,6 +421,17 @@ fun DocumentDetailScreen(
                                     if (isSel) {
                                         Icon(Icons.Rounded.CheckCircle, null, tint = Color.White, modifier = Modifier.size(18.dp))
                                     }
+                                }
+                            }
+                            if (isDropTarget && selectedIds.size > 1) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(DayColors.CyanPrimary.copy(alpha = 0.92f))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Drop ${selectedIds.size} here", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -439,7 +535,34 @@ fun DocumentDetailScreen(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
+
+        // Multi-page reorder strip when selecting pages in Grid view!
+        if (selectMode && selectedIds.isNotEmpty() && selectedIds.size < doc.pages.size) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Move ${selectedIds.size}:",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = DayColors.CyanPrimary
+                )
+                GlassChip("Start", false, Icons.Rounded.FirstPage) { onShiftSelected(selectedIds, "start") }
+                GlassChip("Left", false, Icons.AutoMirrored.Rounded.ArrowBack) { onShiftSelected(selectedIds, "left") }
+                GlassChip("Right", false, Icons.AutoMirrored.Rounded.ArrowForward) { onShiftSelected(selectedIds, "right") }
+                GlassChip("End", false, Icons.Rounded.LastPage) { onShiftSelected(selectedIds, "end") }
+            }
+            Text(
+                "Tip: Long-press and drag any selected page onto another slot to move the whole group there.",
+                style = MaterialTheme.typography.labelMedium,
+                color = DayColors.InkMuted
+            )
+            Spacer(Modifier.height(6.dp))
+        }
 
         // Bottom frosted toolbar (switches cleanly for multi-select!)
         GlassCard(
@@ -548,6 +671,9 @@ fun DocumentDetailScreen(
                     ShareOptionRow(Icons.Rounded.ViewCarousel, "Share as Long Image", "Stitch pages vertically into one image") {
                         showShareSheet = false; onShareLongImage(selectedIds)
                     }
+                    ShareOptionRow(Icons.Rounded.MenuBook, "Book Split: Odd & Even", "Duplex printing (1,3,5… & 2,4,6…)") {
+                        showShareSheet = false; showBookSplit = true
+                    }
                     ShareOptionRow(Icons.Rounded.PictureAsPdf, "Export Separate PDFs", "One PDF per page to Downloads/Dayscanner") {
                         showShareSheet = false; onExportSeparatePdfs(selectedIds)
                     }
@@ -563,6 +689,53 @@ fun DocumentDetailScreen(
                 }
             },
             confirmButton = { TextButton(onClick = { showShareSheet = false }) { Text("Close") } }
+        )
+    }
+
+    if (showBookSplit) {
+        val oddCount = (doc.pages.size + 1) / 2
+        val evenCount = doc.pages.size / 2
+        AlertDialog(
+            onDismissRequest = { showBookSplit = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Book Split: Odd & Even") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "${doc.pages.size} pages → $oddCount Odd (1,3,5…) · $evenCount Even (2,4,6…)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = DayColors.CyanPrimary
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Reverse Even pages", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Flip the printed Odd stack into the tray so page 2 lands behind page 1.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = DayColors.InkMuted
+                            )
+                        }
+                        Switch(checked = reverseEven, onCheckedChange = { reverseEven = it })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassChip("Save Both PDFs", true, Icons.Rounded.CallSplit) {
+                            showBookSplit = false
+                            onSplitOddEven(reverseEven, "save_both")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassChip("Print Odd", false, Icons.Rounded.Print) {
+                            showBookSplit = false
+                            onSplitOddEven(reverseEven, "print_odd")
+                        }
+                        GlassChip(if (reverseEven) "Print Even (Rev)" else "Print Even", false, Icons.Rounded.Print) {
+                            showBookSplit = false
+                            onSplitOddEven(reverseEven, "print_even")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBookSplit = false }) { Text("Close") } }
         )
     }
 

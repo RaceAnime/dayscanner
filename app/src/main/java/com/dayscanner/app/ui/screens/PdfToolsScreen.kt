@@ -22,11 +22,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -58,6 +61,7 @@ fun PdfToolsScreen(
     onImportPdfToEdit: (Uri) -> Unit,
     onMerge: (List<Uri>, String, Boolean) -> Unit,
     onSplit: (Uri, List<Int>, String, String, Boolean) -> Unit,
+    onSplitOddEven: (Uri, String, Boolean, String) -> Unit,
     onLock: (Uri, String, String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
@@ -75,6 +79,22 @@ fun PdfToolsScreen(
     var lockUri by remember { mutableStateOf<Uri?>(null) }
     var lockPassword by remember { mutableStateOf("") }
     var lockName by remember { mutableStateOf("Protected_PDF") }
+
+    var bookUri by remember { mutableStateOf<Uri?>(null) }
+    var bookPageCount by remember { mutableIntStateOf(0) }
+    var bookName by remember { mutableStateOf("Book_Print") }
+    var reverseEven by remember { mutableStateOf(true) }
+
+    val bookLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            bookUri = uri
+            scope.launch {
+                bookPageCount = withContext(Dispatchers.IO) { PdfEngine.getPdfPageCount(context, uri) }
+            }
+        }
+    }
 
     val importPdfLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -118,6 +138,61 @@ fun PdfToolsScreen(
         }
 
         Spacer(Modifier.height(16.dp))
+
+        // 1-Tap Book Print: Odd / Even PDF Split (manual duplex!)
+        GlassCard(shape = RoundedCornerShape(22.dp), strong = true, contentPadding = PaddingValues(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Book Print: Odd & Even Split", style = MaterialTheme.typography.titleMedium)
+                val oddCount = if (bookPageCount > 0) (bookPageCount + 1) / 2 else 0
+                val evenCount = bookPageCount / 2
+                Text(
+                    if (bookUri == null) "Split any book PDF into Odd (1,3,5…) and Even (2,4,6…) for easy double-sided printing."
+                    else "$bookPageCount pages → $oddCount Odd · $evenCount Even",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (bookUri == null) DayColors.InkMuted else DayColors.CyanPrimary
+                )
+                GlassChip("Choose Book PDF", selected = bookUri != null, icon = Icons.Rounded.MenuBook) {
+                    bookLauncher.launch(arrayOf("application/pdf"))
+                }
+                if (bookUri != null) {
+                    OutlinedTextField(
+                        value = bookName,
+                        onValueChange = { bookName = it },
+                        label = { Text("Base output name") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Reverse Even pages", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Recommended: flip the printed Odd stack straight into the tray so page 2 prints behind page 1.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = DayColors.InkMuted
+                            )
+                        }
+                        Switch(checked = reverseEven, onCheckedChange = { reverseEven = it })
+                    }
+                    CyanGradientButton(
+                        text = "Split Both (ODD + EVEN)",
+                        icon = Icons.Rounded.CallSplit,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { bookUri?.let { onSplitOddEven(it, bookName, reverseEven, "save_both") } }
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        GlassChip("Print Odd", false, Icons.Rounded.Print) {
+                            bookUri?.let { onSplitOddEven(it, bookName, reverseEven, "print_odd") }
+                        }
+                        GlassChip(if (reverseEven) "Print Even (Rev)" else "Print Even", false, Icons.Rounded.Print) {
+                            bookUri?.let { onSplitOddEven(it, bookName, reverseEven, "print_even") }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         // Import PDF as editable doc
         GlassCard(shape = RoundedCornerShape(22.dp), strong = true, contentPadding = PaddingValues(16.dp), modifier = Modifier.fillMaxWidth()) {
@@ -194,6 +269,21 @@ fun PdfToolsScreen(
                 }
                 if (splitPageCount > 0) {
                     Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        GlassChip("All Odd", false) {
+                            splitSelected.clear()
+                            for (i in 0 until splitPageCount step 2) splitSelected.add(i)
+                        }
+                        GlassChip("All Even", false) {
+                            splitSelected.clear()
+                            for (i in 1 until splitPageCount step 2) splitSelected.add(i)
+                        }
+                        GlassChip("Clear", false) { splitSelected.clear() }
+                    }
+                    Spacer(Modifier.height(6.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)

@@ -297,6 +297,9 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                             onDeletePage = { pageId -> vm.deletePage(doc.id, pageId) },
                             onDeletePages = { ids -> vm.deletePages(doc.id, ids) },
                             onMovePage = { idx, delta -> vm.movePage(doc.id, idx, delta) },
+                            onMoveSelectedTo = { ids, target -> vm.moveSelectedPagesTo(doc.id, ids, target) },
+                            onShiftSelected = { ids, dir -> vm.shiftSelectedPages(doc.id, ids, dir) },
+                            onSplitOddEven = { rev, action -> vm.splitDocOddEven(doc.id, rev, action) },
                             onBatchTransform = { ids, flt, rot, trim ->
                                 vm.batchTransformPages(doc.id, ids, flt, rot, trim)
                             },
@@ -395,6 +398,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onImportPdfToEdit = vm::importPdfAsDocument,
                         onMerge = vm::mergePdfFiles,
                         onSplit = vm::splitPdfFile,
+                        onSplitOddEven = vm::splitPdfOddEven,
                         onLock = vm::lockPdfFile
                     )
                 }

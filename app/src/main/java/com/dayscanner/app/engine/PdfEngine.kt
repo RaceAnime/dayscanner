@@ -148,13 +148,15 @@ object PdfEngine {
 
     /**
      * Extracts selected 0-based page indices from a PDF URI into a new PDF file.
+     * Set [preserveOrder] = true for book duplex printing (e.g. reversed even pages).
      */
     fun splitPdf(
         context: Context,
         uri: Uri,
         pageIndices: List<Int>,
         outputFile: File,
-        password: String = ""
+        password: String = "",
+        preserveOrder: Boolean = false
     ): File {
         outputFile.parentFile?.mkdirs()
         val temp = File(context.cacheDir, "split_src.pdf")
@@ -164,7 +166,8 @@ object PdfEngine {
         val src = PDDocument.load(temp)
         val out = PDDocument()
         try {
-            val valid = pageIndices.distinct().sorted().filter { it in 0 until src.numberOfPages }
+            val base = if (preserveOrder) pageIndices.distinct() else pageIndices.distinct().sorted()
+            val valid = base.filter { it in 0 until src.numberOfPages }
             valid.forEach { out.addPage(src.getPage(it)) }
             if (password.isNotBlank()) {
                 val policy = StandardProtectionPolicy(password, password, AccessPermission()).apply {
