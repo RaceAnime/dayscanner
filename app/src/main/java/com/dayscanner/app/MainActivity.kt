@@ -1,0 +1,539 @@
+package com.dayscanner.app
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.dayscanner.app.data.ExportOptions
+import com.dayscanner.app.ui.AppRoute
+import com.dayscanner.app.ui.MainViewModel
+import com.dayscanner.app.ui.components.GlassBackdrop
+import com.dayscanner.app.ui.components.GlassCard
+import com.dayscanner.app.ui.screens.DocumentDetailScreen
+import com.dayscanner.app.ui.screens.ExportPdfDialog
+import com.dayscanner.app.ui.screens.HomeScreen
+import com.dayscanner.app.ui.screens.IdCardCollageScreen
+import com.dayscanner.app.ui.screens.OcrScreen
+import com.dayscanner.app.ui.screens.PageEditorScreen
+import com.dayscanner.app.ui.screens.PdfToolsScreen
+import com.dayscanner.app.ui.screens.SettingsScreen
+import com.dayscanner.app.ui.screens.SignatureScreen
+import com.dayscanner.app.ui.theme.DayColors
+import com.dayscanner.app.ui.theme.DayscannerTheme
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+    private val vm: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        )
+        handleIncomingIntent(intent)
+
+        setContent {
+            DayscannerTheme {
+                DayscannerRoot(activity = this, vm = vm)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val type = intent.type.orEmpty()
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    if (type.startsWith("application/pdf")) vm.importPdfAsDocument(uri)
+                    else if (type.startsWith("image/")) vm.importImageUris(listOf(uri))
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) vm.importImageUris(uris)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
+    val state by vm.state.collectAsState()
+    var scanTargetDocId by remember { mutableStateOf<String?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var exportDocId by remember { mutableStateOf<String?>(null) }
+
+    // Fallback native camera capture
+    val cameraFallbackLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            vm.importImageUris(listOf(uri), targetDocId = scanTargetDocId)
+        }
+        pendingCameraUri = null
+    }
+
+    // Google ML Kit Document Scanner (live edge detection, auto-capture, shadow/stain removal)
+    val mlKitScannerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(res.data)
+            val pageUris = scanResult?.pages?.map { it.imageUri }.orEmpty()
+            if (pageUris.isNotEmpty()) {
+                vm.importImageUris(
+                    uris = pageUris,
+                    targetDocId = scanTargetDocId,
+                    applyDefaultFilter = false // ML Kit already auto-cleaned!
+                )
+            }
+        }
+    }
+
+    val importImagesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(30)
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.importImageUris(uris, targetDocId = null)
+    }
+
+    val importPdfLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { vm.importPdfAsDocument(it) } }
+
+    fun launchScanner(targetDocId: String? = null) {
+        scanTargetDocId = targetDocId
+        val options = GmsDocumentScannerOptions.Builder()
+            .setGalleryImportAllowed(true)
+            .setPageLimit(30)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .build()
+        GmsDocumentScanning.getClient(options)
+            .getStartScanIntent(activity)
+            .addOnSuccessListener { intentSender ->
+                mlKitScannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+            }
+            .addOnFailureListener {
+                // Graceful fallback to direct camera if Play Services scanner unavailable
+                val file = File(vm.repo.cameraCacheDir, "cam_${System.currentTimeMillis()}.jpg")
+                val uri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    file
+                )
+                pendingCameraUri = uri
+                runCatching { cameraFallbackLauncher.launch(uri) }
+                    .onFailure {
+                        Toast.makeText(activity, "Camera unavailable", Toast.LENGTH_SHORT).show()
+                    }
+            }
+    }
+
+    BackHandler(enabled = state.route != AppRoute.Home) {
+        when (val r = state.route) {
+            is AppRoute.PageEditor -> vm.navigate(AppRoute.DocDetail(r.docId))
+            is AppRoute.Ocr -> vm.navigate(AppRoute.DocDetail(r.docId))
+            is AppRoute.Signature -> {
+                if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
+                else vm.navigate(AppRoute.Home)
+            }
+            else -> vm.navigate(AppRoute.Home)
+        }
+    }
+
+    val showBottomBar = state.route is AppRoute.Home ||
+        state.route is AppRoute.PdfTools ||
+        state.route is AppRoute.Settings ||
+        (state.route is AppRoute.Signature && (state.route as AppRoute.Signature).attachDocId == null)
+
+    GlassBackdrop {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            when (val r = state.route) {
+                is AppRoute.Home -> {
+                    HomeScreen(
+                        state = state,
+                        docs = vm.filteredDocuments(),
+                        onScanClick = { launchScanner(null) },
+                        onImportImagesClick = {
+                            importImagesLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onImportPdfClick = { importPdfLauncher.launch(arrayOf("application/pdf")) },
+                        onSearchChange = vm::setSearch,
+                        onFolderSelect = vm::setFolder,
+                        onAddFolder = vm::addFolder,
+                        onSortChange = vm::setSortOrder,
+                        onToggleGrid = vm::toggleGridView,
+                        onNavigate = vm::navigate,
+                        onToggleStar = vm::toggleStar,
+                        onRename = vm::renameDocument,
+                        onDelete = vm::deleteDocument,
+                        onDuplicate = vm::duplicateDocument
+                    )
+                }
+                is AppRoute.DocDetail -> {
+                    val doc = state.documents.firstOrNull { it.id == r.docId }
+                    if (doc != null) {
+                        DocumentDetailScreen(
+                            doc = doc,
+                            folders = state.settings.customFolders,
+                            onBack = { vm.navigate(AppRoute.Home) },
+                            onAddPageScan = { launchScanner(doc.id) },
+                            onEditPage = { pageId -> vm.navigate(AppRoute.PageEditor(doc.id, pageId)) },
+                            onOcrPage = { pageId -> vm.navigate(AppRoute.Ocr(doc.id, pageId)) },
+                            onSignPage = { pageId -> vm.navigate(AppRoute.Signature(doc.id, pageId)) },
+                            onRotatePage = { pageId -> vm.rotatePageQuick(doc.id, pageId) },
+                            onDeletePage = { pageId -> vm.deletePage(doc.id, pageId) },
+                            onMovePage = { idx, delta -> vm.movePage(doc.id, idx, delta) },
+                            onApplyFilterAll = { flt -> vm.applyFilterToAllPages(doc.id, flt) },
+                            onRename = { vm.renameDocument(doc.id, it) },
+                            onMoveFolder = { vm.moveDocumentToFolder(doc.id, it) },
+                            onExportPdf = { exportDocId = doc.id },
+                            onShareImages = { vm.shareDocumentImages(doc.id) },
+                            onPrint = {
+                                vm.exportPdf(
+                                    doc.id,
+                                    ExportOptions(
+                                        pageSize = state.settings.defaultPageSize,
+                                        quality = state.settings.defaultQuality,
+                                        addPageNumbers = state.settings.includePageNumbers
+                                    ),
+                                    share = false,
+                                    print = true
+                                )
+                            },
+                            onDeleteDoc = { vm.deleteDocument(doc.id) }
+                        )
+                    } else {
+                        vm.navigate(AppRoute.Home)
+                    }
+                }
+                is AppRoute.PageEditor -> {
+                    val doc = state.documents.firstOrNull { it.id == r.docId }
+                    val page = doc?.pages?.firstOrNull { it.id == r.pageId }
+                    if (doc != null && page != null) {
+                        PageEditorScreen(
+                            page = page,
+                            onBack = { vm.navigate(AppRoute.DocDetail(doc.id)) },
+                            onSaveEdits = { filter, rot, bright, contrast ->
+                                vm.updatePageProcessing(doc.id, page.id, filter, rot, bright, contrast) {
+                                    vm.navigate(AppRoute.DocDetail(doc.id))
+                                }
+                            },
+                            onApplyCrop = { corners ->
+                                vm.applyPerspectiveCrop(doc.id, page.id, corners)
+                            }
+                        )
+                    } else {
+                        vm.navigate(AppRoute.Home)
+                    }
+                }
+                is AppRoute.Ocr -> {
+                    val doc = state.documents.firstOrNull { it.id == r.docId }
+                    val page = doc?.pages?.firstOrNull { it.id == r.pageId }
+                    if (doc != null && page != null) {
+                        OcrScreen(
+                            docTitle = doc.title,
+                            page = page,
+                            latestOcr = state.ocrResult,
+                            onBack = { vm.navigate(AppRoute.DocDetail(doc.id)) },
+                            onRunOcr = { lang -> vm.runOcr(doc.id, page.id, lang) },
+                            onShare = vm::sharePlainText,
+                            onSaveTxt = vm::saveTextToDownloads
+                        )
+                    } else {
+                        vm.navigate(AppRoute.Home)
+                    }
+                }
+                is AppRoute.Signature -> {
+                    SignatureScreen(
+                        signatures = state.signatures,
+                        attachMode = r.attachDocId != null && r.attachPageId != null,
+                        onBack = {
+                            if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
+                            else vm.navigate(AppRoute.Home)
+                        },
+                        onSaveNew = { name, bmp -> vm.saveSignature(name, bmp, r.attachDocId, r.attachPageId) },
+                        onUseExisting = { sig ->
+                            if (r.attachDocId != null && r.attachPageId != null) {
+                                vm.stampSignatureOnPage(r.attachDocId, r.attachPageId, sig.path, 0.72f, 0.84f, 0.34f)
+                                vm.navigate(AppRoute.DocDetail(r.attachDocId))
+                            }
+                        },
+                        onDeleteExisting = vm::deleteSignature
+                    )
+                }
+                is AppRoute.PdfTools -> {
+                    PdfToolsScreen(
+                        onBack = { vm.navigate(AppRoute.Home) },
+                        onImportPdfToEdit = vm::importPdfAsDocument,
+                        onMerge = vm::mergePdfFiles,
+                        onSplit = vm::splitPdfFile,
+                        onLock = vm::lockPdfFile
+                    )
+                }
+                is AppRoute.IdCardOrCollage -> {
+                    IdCardCollageScreen(
+                        isIdCard = r.isIdCard,
+                        onBack = { vm.navigate(AppRoute.Home) },
+                        onCreateIdCard = vm::composeIdCardDocument,
+                        onCreateCollage = vm::composeCollageDocument
+                    )
+                }
+                is AppRoute.Settings -> {
+                    SettingsScreen(
+                        settings = state.settings,
+                        storageBytes = state.storageBytes,
+                        docCount = state.documents.size,
+                        onUpdate = vm::updateSettings,
+                        onClearCache = vm::clearAllCache
+                    )
+                }
+            }
+
+            // Floating glass bottom navigation dock with glowing cyan Scan button
+            if (showBottomBar) {
+                GlassBottomDock(
+                    currentRoute = state.route,
+                    onNavigate = vm::navigate,
+                    onScan = { launchScanner(null) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 18.dp, vertical = 14.dp)
+                )
+            }
+
+            // Busy frosted overlay
+            if (state.isBusy) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x55083344))
+                        .clickable(enabled = false) {},
+                    contentAlignment = Alignment.Center
+                ) {
+                    GlassCard(
+                        shape = RoundedCornerShape(24.dp),
+                        strong = true,
+                        contentPadding = PaddingValues(horizontal = 28.dp, vertical = 22.dp)
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = DayColors.CyanPrimary)
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                state.busyMessage.ifBlank { "Working…" },
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    exportDocId?.let { id ->
+        val doc = state.documents.firstOrNull { it.id == id }
+        if (doc != null) {
+            ExportPdfDialog(
+                docTitle = doc.title,
+                settings = state.settings,
+                onDismiss = { exportDocId = null },
+                onExport = { options, share, print -> vm.exportPdf(doc.id, options, share, print) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun GlassBottomDock(
+    currentRoute: AppRoute,
+    onNavigate: (AppRoute) -> Unit,
+    onScan: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier.fillMaxWidth()) {
+        GlassCard(
+            shape = RoundedCornerShape(30.dp),
+            strong = true,
+            elevation = 14.dp,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(66.dp)
+                .align(Alignment.BottomCenter)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                DockItem(
+                    icon = Icons.Rounded.Folder,
+                    label = "Docs",
+                    selected = currentRoute is AppRoute.Home,
+                    onClick = { onNavigate(AppRoute.Home) },
+                    modifier = Modifier.weight(1f)
+                )
+                DockItem(
+                    icon = Icons.Rounded.Build,
+                    label = "Tools",
+                    selected = currentRoute is AppRoute.PdfTools,
+                    onClick = { onNavigate(AppRoute.PdfTools) },
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.weight(1f)) // Center hole for radiant Scan orb
+                DockItem(
+                    icon = Icons.Rounded.Draw,
+                    label = "Sign",
+                    selected = currentRoute is AppRoute.Signature,
+                    onClick = { onNavigate(AppRoute.Signature()) },
+                    modifier = Modifier.weight(1f)
+                )
+                DockItem(
+                    icon = Icons.Rounded.Settings,
+                    label = "Settings",
+                    selected = currentRoute is AppRoute.Settings,
+                    onClick = { onNavigate(AppRoute.Settings) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Elevated glowing cyan Scan Orb
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(bottom = 14.dp)
+                .size(66.dp)
+                .shadow(
+                    elevation = 16.dp,
+                    shape = CircleShape,
+                    ambientColor = Color(0x6600899D),
+                    spotColor = Color(0x8800C2D1)
+                )
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(DayColors.CyanBright, DayColors.CyanPrimary)))
+                .border(2.5.dp, Color.White.copy(alpha = 0.9f), CircleShape)
+                .clickable(onClick = onScan),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Rounded.DocumentScanner,
+                contentDescription = "Scan",
+                tint = Color.White,
+                modifier = Modifier.size(30.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DockItem(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tint = if (selected) DayColors.CyanPrimary else DayColors.InkMuted
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp)
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+        )
+    }
+}

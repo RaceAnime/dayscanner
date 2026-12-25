@@ -1,0 +1,884 @@
+package com.dayscanner.app.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PointF
+import android.net.Uri
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.dayscanner.app.data.AppSettings
+import com.dayscanner.app.data.DocFilter
+import com.dayscanner.app.data.DocumentRepository
+import com.dayscanner.app.data.ExportOptions
+import com.dayscanner.app.data.ScanDocument
+import com.dayscanner.app.data.ScanPage
+import com.dayscanner.app.data.SignatureAsset
+import com.dayscanner.app.data.SortOrder
+import com.dayscanner.app.engine.ImageProcessor
+import com.dayscanner.app.engine.OcrEngine
+import com.dayscanner.app.engine.OcrLanguage
+import com.dayscanner.app.engine.PdfEngine
+import com.dayscanner.app.engine.PrintHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+sealed class AppRoute {
+    data object Home : AppRoute()
+    data class DocDetail(val docId: String) : AppRoute()
+    data class PageEditor(val docId: String, val pageId: String) : AppRoute()
+    data class Ocr(val docId: String, val pageId: String) : AppRoute()
+    data class Signature(val attachDocId: String? = null, val attachPageId: String? = null) : AppRoute()
+    data object PdfTools : AppRoute()
+    data class IdCardOrCollage(val isIdCard: Boolean) : AppRoute()
+    data object Settings : AppRoute()
+}
+
+data class MainUiState(
+    val documents: List<ScanDocument> = emptyList(),
+    val settings: AppSettings = AppSettings(),
+    val signatures: List<SignatureAsset> = emptyList(),
+    val selectedFolder: String = "All",
+    val searchQuery: String = "",
+    val route: AppRoute = AppRoute.Home,
+    val isBusy: Boolean = false,
+    val busyMessage: String = "",
+    val ocrResult: String = "",
+    val storageBytes: Long = 0L
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    val repo = DocumentRepository(application)
+
+    private val _state = MutableStateFlow(MainUiState())
+    val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val docs = repo.loadDocuments()
+            val settings = repo.loadSettings()
+            val sigs = repo.loadSignatures()
+            val bytes = repo.estimateTotalStorageBytes(docs)
+            _state.update {
+                it.copy(
+                    documents = docs,
+                    settings = settings,
+                    signatures = sigs,
+                    storageBytes = bytes
+                )
+            }
+        }
+    }
+
+    private fun appContext(): Context = getApplication<Application>()
+
+    private fun toast(msg: String) {
+        viewModelScope.launch(Dispatchers.Main) {
+            Toast.makeText(appContext(), msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun navigate(route: AppRoute) {
+        _state.update { it.copy(route = route) }
+    }
+
+    fun setFolder(folder: String) {
+        _state.update { it.copy(selectedFolder = folder) }
+    }
+
+    fun setSearch(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun addFolder(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val current = _state.value.settings
+        if (current.customFolders.any { it.equals(clean, ignoreCase = true) }) {
+            toast("Folder already exists")
+            return
+        }
+        updateSettings(current.copy(customFolders = current.customFolders + clean))
+    }
+
+    fun updateSettings(newSettings: AppSettings) {
+        _state.update { it.copy(settings = newSettings) }
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.saveSettings(newSettings)
+        }
+    }
+
+    fun setSortOrder(order: SortOrder) {
+        updateSettings(_state.value.settings.copy(sortOrder = order))
+    }
+
+    fun toggleGridView() {
+        updateSettings(_state.value.settings.copy(gridView = !_state.value.settings.gridView))
+    }
+
+    private fun persistDocs(updated: List<ScanDocument>) {
+        _state.update { it.copy(documents = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.saveDocuments(updated)
+            val bytes = repo.estimateTotalStorageBytes(updated)
+            _state.update { it.copy(storageBytes = bytes) }
+        }
+    }
+
+    fun getDocument(docId: String): ScanDocument? =
+        _state.value.documents.firstOrNull { it.id == docId }
+
+    fun filteredDocuments(): List<ScanDocument> {
+        val s = _state.value
+        val q = s.searchQuery.trim().lowercase()
+        val list = s.documents.filter { doc ->
+            val folderOk = when (s.selectedFolder) {
+                "All" -> true
+                "Starred" -> doc.starred
+                else -> doc.folder.equals(s.selectedFolder, ignoreCase = true)
+            }
+            val searchOk = if (q.isEmpty()) {
+                true
+            } else {
+                doc.title.lowercase().contains(q) ||
+                    doc.folder.lowercase().contains(q) ||
+                    doc.combinedOcrText.lowercase().contains(q)
+            }
+            folderOk && searchOk
+        }
+        return when (s.settings.sortOrder) {
+            SortOrder.NEWEST -> list.sortedByDescending { it.updatedAt }
+            SortOrder.OLDEST -> list.sortedBy { it.updatedAt }
+            SortOrder.NAME -> list.sortedBy { it.title.lowercase() }
+            SortOrder.PAGES -> list.sortedByDescending { it.pages.size }
+        }
+    }
+
+    /**
+     * Imports image URIs into a new document or appends to an existing one.
+     */
+    fun importImageUris(
+        uris: List<Uri>,
+        targetDocId: String? = null,
+        folder: String? = null,
+        titlePrefix: String = "Scan",
+        applyDefaultFilter: Boolean = _state.value.settings.autoApplyFilter
+    ) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Processing ${uris.size} page(s)…") }
+            val resultDocId = withContext(Dispatchers.IO) {
+                val docId = targetDocId ?: UUID.randomUUID().toString()
+                val defaultFilter = if (applyDefaultFilter) _state.value.settings.defaultFilter else DocFilter.ORIGINAL
+                val newPages = uris.mapNotNull { uri ->
+                    val pageId = UUID.randomUUID().toString()
+                    val origFile = repo.newPageFile(docId, pageId, "orig")
+                    val procFile = repo.newPageFile(docId, pageId, "proc")
+                    if (!ImageProcessor.copyUriToFile(appContext(), uri, origFile)) return@mapNotNull null
+                    if (defaultFilter == DocFilter.ORIGINAL) {
+                        origFile.copyTo(procFile, overwrite = true)
+                    } else {
+                        val bmp = ImageProcessor.decodeSampled(origFile.absolutePath, 2200)
+                        if (bmp != null) {
+                            val filtered = ImageProcessor.applyTransformAndFilter(bmp, defaultFilter)
+                            ImageProcessor.saveJpeg(filtered, procFile, 90)
+                            if (filtered != bmp) filtered.recycle()
+                            bmp.recycle()
+                        } else {
+                            origFile.copyTo(procFile, overwrite = true)
+                        }
+                    }
+                    ScanPage(
+                        id = pageId,
+                        originalPath = origFile.absolutePath,
+                        processedPath = procFile.absolutePath,
+                        filter = defaultFilter
+                    )
+                }
+                if (newPages.isEmpty()) return@withContext null
+
+                val docs = _state.value.documents.toMutableList()
+                val existingIdx = docs.indexOfFirst { it.id == docId }
+                if (existingIdx >= 0) {
+                    val old = docs[existingIdx]
+                    docs[existingIdx] = old.copy(
+                        pages = old.pages + newPages,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                } else {
+                    val chosenFolder = folder ?: _state.value.selectedFolder.takeIf {
+                        it != "All" && it != "Starred"
+                    } ?: "General"
+                    docs.add(
+                        0,
+                        ScanDocument(
+                            id = docId,
+                            title = repo.defaultTitle(titlePrefix),
+                            folder = chosenFolder,
+                            pages = newPages
+                        )
+                    )
+                }
+                persistDocs(docs)
+                docId
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (resultDocId != null) {
+                navigate(AppRoute.DocDetail(resultDocId))
+                toast("Saved ${uris.size} page(s)")
+            } else {
+                toast("Could not load selected images")
+            }
+        }
+    }
+
+    /**
+     * Imports an existing PDF into an editable multi-page Dayscanner document.
+     */
+    fun importPdfAsDocument(uri: Uri) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Importing PDF pages…") }
+            val newDocId = withContext(Dispatchers.IO) {
+                runCatching {
+                    val docId = UUID.randomUUID().toString()
+                    val pages = mutableListOf<ScanPage>()
+                    PdfEngine.renderPdfPages(appContext(), uri, maxWidth = 1700, maxPages = 50) { _, _, bmp ->
+                        val pageId = UUID.randomUUID().toString()
+                        val orig = repo.newPageFile(docId, pageId, "orig")
+                        val proc = repo.newPageFile(docId, pageId, "proc")
+                        ImageProcessor.saveJpeg(bmp, orig, 90)
+                        orig.copyTo(proc, overwrite = true)
+                        bmp.recycle()
+                        pages += ScanPage(
+                            id = pageId,
+                            originalPath = orig.absolutePath,
+                            processedPath = proc.absolutePath,
+                            filter = DocFilter.ORIGINAL
+                        )
+                    }
+                    if (pages.isEmpty()) return@runCatching null
+                    val doc = ScanDocument(
+                        id = docId,
+                        title = repo.defaultTitle("PDF"),
+                        folder = "General",
+                        pages = pages
+                    )
+                    persistDocs(listOf(doc) + _state.value.documents)
+                    docId
+                }.getOrNull()
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (newDocId != null) {
+                navigate(AppRoute.DocDetail(newDocId))
+                toast("PDF imported for editing")
+            } else {
+                toast("Failed to import PDF")
+            }
+        }
+    }
+
+    fun renameDocument(docId: String, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) return
+        val updated = _state.value.documents.map {
+            if (it.id == docId) it.copy(title = clean, updatedAt = System.currentTimeMillis()) else it
+        }
+        persistDocs(updated)
+    }
+
+    fun moveDocumentToFolder(docId: String, folder: String) {
+        val updated = _state.value.documents.map {
+            if (it.id == docId) it.copy(folder = folder, updatedAt = System.currentTimeMillis()) else it
+        }
+        persistDocs(updated)
+        toast("Moved to $folder")
+    }
+
+    fun toggleStar(docId: String) {
+        val updated = _state.value.documents.map {
+            if (it.id == docId) it.copy(starred = !it.starred) else it
+        }
+        persistDocs(updated)
+    }
+
+    fun deleteDocument(docId: String) {
+        val target = getDocument(docId) ?: return
+        val updated = _state.value.documents.filterNot { it.id == docId }
+        persistDocs(updated)
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.deleteDocumentFiles(target)
+        }
+        if ((_state.value.route as? AppRoute.DocDetail)?.docId == docId) {
+            navigate(AppRoute.Home)
+        }
+        toast("Deleted \"${target.title}\"")
+    }
+
+    fun duplicateDocument(docId: String) {
+        val src = getDocument(docId) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val newId = UUID.randomUUID().toString()
+            val copiedPages = src.pages.map { p ->
+                val pid = UUID.randomUUID().toString()
+                val newOrig = repo.newPageFile(newId, pid, "orig")
+                val newProc = repo.newPageFile(newId, pid, "proc")
+                File(p.originalPath).takeIf { it.exists() }?.copyTo(newOrig, overwrite = true)
+                File(p.processedPath).takeIf { it.exists() }?.copyTo(newProc, overwrite = true)
+                p.copy(id = pid, originalPath = newOrig.absolutePath, processedPath = newProc.absolutePath)
+            }
+            val copy = src.copy(
+                id = newId,
+                title = "${src.title} (Copy)",
+                pages = copiedPages,
+                createdAt = System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis()
+            )
+            persistDocs(listOf(copy) + _state.value.documents)
+            toast("Duplicated document")
+        }
+    }
+
+    fun movePage(docId: String, pageIndex: Int, delta: Int) {
+        val doc = getDocument(docId) ?: return
+        val target = pageIndex + delta
+        if (target !in doc.pages.indices) return
+        val list = doc.pages.toMutableList()
+        val item = list.removeAt(pageIndex)
+        list.add(target, item)
+        persistDocs(_state.value.documents.map {
+            if (it.id == docId) it.copy(pages = list, updatedAt = System.currentTimeMillis()) else it
+        })
+    }
+
+    fun deletePage(docId: String, pageId: String) {
+        val doc = getDocument(docId) ?: return
+        val removed = doc.pages.firstOrNull { it.id == pageId }
+        val remaining = doc.pages.filterNot { it.id == pageId }
+        if (remaining.isEmpty()) {
+            deleteDocument(docId)
+            return
+        }
+        persistDocs(_state.value.documents.map {
+            if (it.id == docId) it.copy(pages = remaining, updatedAt = System.currentTimeMillis()) else it
+        })
+        if (removed != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                File(removed.originalPath).delete()
+                File(removed.processedPath).delete()
+            }
+        }
+        toast("Page removed")
+    }
+
+    fun rotatePageQuick(docId: String, pageId: String) {
+        val doc = getDocument(docId) ?: return
+        val page = doc.pages.firstOrNull { it.id == pageId } ?: return
+        val newRot = (page.rotation + 90) % 360
+        updatePageProcessing(docId, pageId, page.filter, newRot, page.brightness, page.contrast)
+    }
+
+    fun applyFilterToAllPages(docId: String, filter: DocFilter) {
+        val doc = getDocument(docId) ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Applying ${filter.label} to all pages…") }
+            withContext(Dispatchers.IO) {
+                val updatedPages = doc.pages.map { page ->
+                    val orig = ImageProcessor.decodeSampled(page.originalPath, 2200)
+                    if (orig != null) {
+                        val out = ImageProcessor.applyTransformAndFilter(
+                            orig, filter, page.rotation, page.brightness, page.contrast
+                        )
+                        val dest = repo.newPageFile(docId, page.id, "proc_${System.currentTimeMillis()}")
+                        ImageProcessor.saveJpeg(out, dest, 90)
+                        if (out != orig) out.recycle()
+                        orig.recycle()
+                        if (page.processedPath != page.originalPath) File(page.processedPath).delete()
+                        page.copy(processedPath = dest.absolutePath, filter = filter)
+                    } else {
+                        page
+                    }
+                }
+                persistDocs(_state.value.documents.map {
+                    if (it.id == docId) it.copy(pages = updatedPages, updatedAt = System.currentTimeMillis()) else it
+                })
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            toast("Applied ${filter.label} to all pages")
+        }
+    }
+
+    fun updatePageProcessing(
+        docId: String,
+        pageId: String,
+        filter: DocFilter,
+        rotation: Int,
+        brightness: Float,
+        contrast: Float,
+        onDone: (() -> Unit)? = null
+    ) {
+        val doc = getDocument(docId) ?: return
+        val page = doc.pages.firstOrNull { it.id == pageId } ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Enhancing page…") }
+            withContext(Dispatchers.IO) {
+                val orig = ImageProcessor.decodeSampled(page.originalPath, 2200) ?: return@withContext
+                val out = ImageProcessor.applyTransformAndFilter(orig, filter, rotation, brightness, contrast)
+                val dest = repo.newPageFile(docId, pageId, "proc_${System.currentTimeMillis()}")
+                ImageProcessor.saveJpeg(out, dest, 90)
+                if (out != orig) out.recycle()
+                orig.recycle()
+                if (page.processedPath != page.originalPath) File(page.processedPath).delete()
+                val updatedPages = doc.pages.map {
+                    if (it.id == pageId) {
+                        it.copy(
+                            processedPath = dest.absolutePath,
+                            filter = filter,
+                            rotation = rotation,
+                            brightness = brightness,
+                            contrast = contrast
+                        )
+                    } else it
+                }
+                persistDocs(_state.value.documents.map {
+                    if (it.id == docId) it.copy(pages = updatedPages, updatedAt = System.currentTimeMillis()) else it
+                })
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            onDone?.invoke()
+        }
+    }
+
+    fun applyPerspectiveCrop(docId: String, pageId: String, corners: List<PointF>) {
+        val doc = getDocument(docId) ?: return
+        val page = doc.pages.firstOrNull { it.id == pageId } ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Straightening page…") }
+            withContext(Dispatchers.IO) {
+                val orig = ImageProcessor.decodeSampled(page.originalPath, 2200) ?: return@withContext
+                val rotated = if (page.rotation % 360 != 0) {
+                    val m = android.graphics.Matrix().apply { postRotate(page.rotation.toFloat()) }
+                    val r = Bitmap.createBitmap(orig, 0, 0, orig.width, orig.height, m, true)
+                    if (r != orig) orig.recycle()
+                    r
+                } else orig
+                val cropped = ImageProcessor.perspectiveCrop(rotated, corners)
+                val newOrig = repo.newPageFile(docId, pageId, "orig_${System.currentTimeMillis()}")
+                ImageProcessor.saveJpeg(cropped, newOrig, 92)
+                val filtered = ImageProcessor.applyTransformAndFilter(
+                    cropped, page.filter, 0, page.brightness, page.contrast
+                )
+                val newProc = repo.newPageFile(docId, pageId, "proc_${System.currentTimeMillis()}")
+                ImageProcessor.saveJpeg(filtered, newProc, 90)
+                if (filtered != cropped) filtered.recycle()
+                if (cropped != rotated) cropped.recycle()
+                rotated.recycle()
+
+                File(page.originalPath).delete()
+                if (page.processedPath != page.originalPath) File(page.processedPath).delete()
+
+                val updatedPages = doc.pages.map {
+                    if (it.id == pageId) {
+                        it.copy(
+                            originalPath = newOrig.absolutePath,
+                            processedPath = newProc.absolutePath,
+                            rotation = 0
+                        )
+                    } else it
+                }
+                persistDocs(_state.value.documents.map {
+                    if (it.id == docId) it.copy(pages = updatedPages, updatedAt = System.currentTimeMillis()) else it
+                })
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            toast("Page cropped & straightened")
+        }
+    }
+
+    fun runOcr(docId: String, pageId: String, language: OcrLanguage) {
+        val doc = getDocument(docId) ?: return
+        val page = doc.pages.firstOrNull { it.id == pageId } ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Reading text offline…") }
+            val result = withContext(Dispatchers.IO) {
+                val bmp = ImageProcessor.decodeSampled(page.processedPath, 2200)
+                    ?: return@withContext Result.failure(IllegalStateException("Image missing"))
+                val res = OcrEngine.recognizeText(bmp, language)
+                bmp.recycle()
+                res
+            }
+            result.onSuccess { text ->
+                val updatedPages = doc.pages.map {
+                    if (it.id == pageId) it.copy(ocrText = text) else it
+                }
+                persistDocs(_state.value.documents.map {
+                    if (it.id == docId) it.copy(pages = updatedPages, updatedAt = System.currentTimeMillis()) else it
+                })
+                _state.update { it.copy(ocrResult = text, isBusy = false, busyMessage = "") }
+                if (text.isBlank()) toast("No text detected on this page")
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, busyMessage = "") }
+                toast("OCR failed: ${err.localizedMessage ?: "unknown error"}")
+            }
+        }
+    }
+
+    fun saveSignature(name: String, bitmap: Bitmap, attachDocId: String?, attachPageId: String?) {
+        viewModelScope.launch {
+            val sigId = UUID.randomUUID().toString()
+            val file = withContext(Dispatchers.IO) {
+                val f = repo.newSignatureFile(sigId)
+                ImageProcessor.savePng(bitmap, f)
+                f
+            }
+            val asset = SignatureAsset(
+                id = sigId,
+                name = name.ifBlank { "Signature ${_state.value.signatures.size + 1}" },
+                path = file.absolutePath
+            )
+            val newSigs = listOf(asset) + _state.value.signatures
+            _state.update { it.copy(signatures = newSigs) }
+            withContext(Dispatchers.IO) { repo.saveSignatures(newSigs) }
+            toast("Signature saved")
+            if (attachDocId != null && attachPageId != null) {
+                stampSignatureOnPage(attachDocId, attachPageId, asset.path, 0.72f, 0.84f, 0.34f)
+                navigate(AppRoute.DocDetail(attachDocId))
+            }
+        }
+    }
+
+    fun deleteSignature(sigId: String) {
+        val target = _state.value.signatures.firstOrNull { it.id == sigId } ?: return
+        val updated = _state.value.signatures.filterNot { it.id == sigId }
+        _state.update { it.copy(signatures = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            File(target.path).delete()
+            repo.saveSignatures(updated)
+        }
+    }
+
+    fun stampSignatureOnPage(
+        docId: String,
+        pageId: String,
+        sigPath: String,
+        centerX: Float,
+        centerY: Float,
+        widthFrac: Float
+    ) {
+        val doc = getDocument(docId) ?: return
+        val page = doc.pages.firstOrNull { it.id == pageId } ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Placing signature…") }
+            withContext(Dispatchers.IO) {
+                val base = ImageProcessor.decodeSampled(page.processedPath, 2200) ?: return@withContext
+                val sig = ImageProcessor.decodeSampled(sigPath, 1000) ?: run {
+                    base.recycle(); return@withContext
+                }
+                val stamped = ImageProcessor.stampSignature(base, sig, centerX, centerY, widthFrac)
+                val newOrig = repo.newPageFile(docId, pageId, "orig_s_${System.currentTimeMillis()}")
+                val newProc = repo.newPageFile(docId, pageId, "proc_s_${System.currentTimeMillis()}")
+                ImageProcessor.saveJpeg(stamped, newOrig, 92)
+                ImageProcessor.saveJpeg(stamped, newProc, 90)
+                base.recycle(); sig.recycle(); stamped.recycle()
+                File(page.originalPath).delete()
+                if (page.processedPath != page.originalPath) File(page.processedPath).delete()
+
+                val updatedPages = doc.pages.map {
+                    if (it.id == pageId) {
+                        it.copy(
+                            originalPath = newOrig.absolutePath,
+                            processedPath = newProc.absolutePath,
+                            rotation = 0,
+                            filter = DocFilter.ORIGINAL
+                        )
+                    } else it
+                }
+                persistDocs(_state.value.documents.map {
+                    if (it.id == docId) it.copy(pages = updatedPages, updatedAt = System.currentTimeMillis()) else it
+                })
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            toast("Signature applied")
+        }
+    }
+
+    fun composeIdCardDocument(frontUri: Uri?, backUri: Uri?, watermark: String) {
+        if (frontUri == null && backUri == null) {
+            toast("Select at least one side")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Creating ID card sheet…") }
+            val docId = withContext(Dispatchers.IO) {
+                val id = UUID.randomUUID().toString()
+                val pid = UUID.randomUUID().toString()
+                val fTmp = frontUri?.let { u ->
+                    File(repo.cameraCacheDir, "id_f.jpg").also { ImageProcessor.copyUriToFile(appContext(), u, it, 1600) }
+                }
+                val bTmp = backUri?.let { u ->
+                    File(repo.cameraCacheDir, "id_b.jpg").also { ImageProcessor.copyUriToFile(appContext(), u, it, 1600) }
+                }
+                val fBmp = fTmp?.let { ImageProcessor.decodeSampled(it.absolutePath, 1600) }
+                val bBmp = bTmp?.let { ImageProcessor.decodeSampled(it.absolutePath, 1600) }
+                val sheet = ImageProcessor.composeIdCardSheet(fBmp, bBmp, watermark)
+                val orig = repo.newPageFile(id, pid, "orig")
+                val proc = repo.newPageFile(id, pid, "proc")
+                ImageProcessor.saveJpeg(sheet, orig, 92)
+                orig.copyTo(proc, overwrite = true)
+                fBmp?.recycle(); bBmp?.recycle(); sheet.recycle()
+                fTmp?.delete(); bTmp?.delete()
+
+                val doc = ScanDocument(
+                    id = id,
+                    title = repo.defaultTitle("ID Card"),
+                    folder = "ID Cards",
+                    pages = listOf(ScanPage(id = pid, originalPath = orig.absolutePath, processedPath = proc.absolutePath))
+                )
+                persistDocs(listOf(doc) + _state.value.documents)
+                id
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            navigate(AppRoute.DocDetail(docId))
+            toast("ID card sheet ready")
+        }
+    }
+
+    fun composeCollageDocument(uris: List<Uri>, cols: Int, rows: Int) {
+        if (uris.isEmpty()) {
+            toast("Select images for collage")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Building collage sheet…") }
+            val docId = withContext(Dispatchers.IO) {
+                val id = UUID.randomUUID().toString()
+                val pid = UUID.randomUUID().toString()
+                val bmps = uris.take(cols * rows).mapIndexedNotNull { idx, u ->
+                    val tf = File(repo.cameraCacheDir, "col_$idx.jpg")
+                    if (ImageProcessor.copyUriToFile(appContext(), u, tf, 1200)) {
+                        val b = ImageProcessor.decodeSampled(tf.absolutePath, 1200)
+                        tf.delete()
+                        b
+                    } else null
+                }
+                if (bmps.isEmpty()) return@withContext null
+                val sheet = ImageProcessor.composeCollageSheet(bmps, cols, rows)
+                bmps.forEach { it.recycle() }
+                val orig = repo.newPageFile(id, pid, "orig")
+                val proc = repo.newPageFile(id, pid, "proc")
+                ImageProcessor.saveJpeg(sheet, orig, 92)
+                orig.copyTo(proc, overwrite = true)
+                sheet.recycle()
+                val doc = ScanDocument(
+                    id = id,
+                    title = repo.defaultTitle("Collage"),
+                    folder = "General",
+                    pages = listOf(ScanPage(id = pid, originalPath = orig.absolutePath, processedPath = proc.absolutePath))
+                )
+                persistDocs(listOf(doc) + _state.value.documents)
+                id
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (docId != null) {
+                navigate(AppRoute.DocDetail(docId))
+                toast("Collage created")
+            }
+        }
+    }
+
+    private fun safeFileName(title: String, ext: String): String {
+        val cleaned = title.replace(Regex("[^A-Za-z0-9._ -]"), "_").trim().ifEmpty { "Dayscanner_Doc" }
+        return "$cleaned.$ext"
+    }
+
+    fun exportPdf(docId: String, options: ExportOptions, share: Boolean, print: Boolean = false) {
+        val doc = getDocument(docId) ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Generating PDF…") }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val fileName = safeFileName(doc.title, "pdf")
+                    val out = File(repo.exportsDir, fileName)
+                    PdfEngine.exportDocumentToPdf(doc, options, out)
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            result.onSuccess { pdf ->
+                when {
+                    print -> PrintHelper.printPdf(appContext(), pdf, doc.title)
+                    share -> shareFile(pdf, "application/pdf")
+                    else -> {
+                        val saved = withContext(Dispatchers.IO) {
+                            PdfEngine.saveToDownloads(appContext(), pdf, pdf.name, "application/pdf")
+                        }
+                        if (saved != null) toast("Saved to Downloads/Dayscanner/${pdf.name}")
+                        else toast("Could not save PDF")
+                    }
+                }
+            }.onFailure { err ->
+                toast("PDF export failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun shareDocumentImages(docId: String) {
+        val doc = getDocument(docId) ?: return
+        val uris = doc.pages.mapNotNull { page ->
+            val f = File(page.processedPath)
+            if (f.exists()) FileProvider.getUriForFile(appContext(), "${appContext().packageName}.fileprovider", f)
+            else null
+        }
+        if (uris.isEmpty()) return
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "image/jpeg"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        val chooser = Intent.createChooser(intent, "Share Images").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        appContext().startActivity(chooser)
+    }
+
+    fun saveTextToDownloads(title: String, text: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = File(repo.exportsDir, safeFileName(title, "txt"))
+            file.writeText(text)
+            val uri = PdfEngine.saveToDownloads(appContext(), file, file.name, "text/plain")
+            if (uri != null) toast("Saved OCR text to Downloads/Dayscanner/${file.name}")
+            else toast("Could not save text file")
+        }
+    }
+
+    fun mergePdfFiles(uris: List<Uri>, name: String, share: Boolean) {
+        if (uris.size < 2) {
+            toast("Pick at least 2 PDF files")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Merging ${uris.size} PDFs…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = File(repo.exportsDir, safeFileName(name.ifBlank { "Merged_${System.currentTimeMillis()}" }, "pdf"))
+                    PdfEngine.mergePdfs(appContext(), uris, out)
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { file ->
+                if (share) shareFile(file, "application/pdf")
+                else {
+                    PdfEngine.saveToDownloads(appContext(), file, file.name, "application/pdf")
+                    toast("Saved to Downloads/Dayscanner/${file.name}")
+                }
+            }.onFailure { toast("Merge failed: ${it.localizedMessage ?: "error"}") }
+        }
+    }
+
+    fun splitPdfFile(uri: Uri, indices: List<Int>, name: String, password: String, share: Boolean) {
+        if (indices.isEmpty()) {
+            toast("Select at least 1 page")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Extracting ${indices.size} page(s)…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = File(repo.exportsDir, safeFileName(name.ifBlank { "Split_${System.currentTimeMillis()}" }, "pdf"))
+                    PdfEngine.splitPdf(appContext(), uri, indices, out, password)
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { file ->
+                if (share) shareFile(file, "application/pdf")
+                else {
+                    PdfEngine.saveToDownloads(appContext(), file, file.name, "application/pdf")
+                    toast("Saved to Downloads/Dayscanner/${file.name}")
+                }
+            }.onFailure { toast("Split failed: ${it.localizedMessage ?: "error"}") }
+        }
+    }
+
+    fun lockPdfFile(uri: Uri, password: String, name: String, share: Boolean) {
+        if (password.isBlank()) {
+            toast("Enter a password")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Encrypting PDF with AES-128…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = File(repo.exportsDir, safeFileName(name.ifBlank { "Protected_${System.currentTimeMillis()}" }, "pdf"))
+                    PdfEngine.protectPdf(appContext(), uri, password, out)
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { file ->
+                if (share) shareFile(file, "application/pdf")
+                else {
+                    PdfEngine.saveToDownloads(appContext(), file, file.name, "application/pdf")
+                    toast("Protected PDF saved to Downloads/Dayscanner")
+                }
+            }.onFailure { toast("Protection failed: ${it.localizedMessage ?: "error"}") }
+        }
+    }
+
+    fun shareFile(file: File, mimeType: String) {
+        val uri = FileProvider.getUriForFile(
+            appContext(),
+            "${appContext().packageName}.fileprovider",
+            file
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(appContext().contentResolver, file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share ${file.name}").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        appContext().startActivity(chooser)
+    }
+
+    fun sharePlainText(text: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        appContext().startActivity(
+            Intent.createChooser(intent, "Share Extracted Text").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+    }
+
+    fun clearAllCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.cameraCacheDir.deleteRecursively()
+            repo.shareCacheDir.deleteRecursively()
+            repo.exportsDir.deleteRecursively()
+            repo.cameraCacheDir.mkdirs()
+            repo.shareCacheDir.mkdirs()
+            repo.exportsDir.mkdirs()
+            toast("Temporary cache cleared")
+        }
+    }
+}
