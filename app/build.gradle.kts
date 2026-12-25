@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayscanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1500
-        versionName = "1.5.0"
+        versionCode = 2000
+        versionName = "2.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -105,6 +105,9 @@ dependencies {
     // Offline On-Device OCR (Latin / English + Devanagari / Hindi)
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:text-recognition-devanagari:16.0.1")
+
+    // Offline On-Device Selfie Segmentation (1-tap passport background removal, zero internet)
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // Apache PDFBox for Android (merge, split, password protect / AES-128, watermark, signature stamp)
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")

@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Portrait
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Star
@@ -314,12 +315,12 @@ fun HomeScreen(
                         onClick = { onNavigate(AppRoute.Signature()) }
                     )
                     QuickActionOrb(
-                        icon = Icons.Rounded.TextFields,
-                        label = "Quick OCR",
+                        icon = Icons.Rounded.Portrait,
+                        label = "Passport",
                         accent = Color(0xFF00899D),
                         containerColor = Color(0xFFD7F4F8),
                         modifier = Modifier.weight(1f),
-                        onClick = onImportImagesClick
+                        onClick = { onNavigate(AppRoute.PassportStudio) }
                     )
                 }
             }

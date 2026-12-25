@@ -72,6 +72,7 @@ import com.dayscanner.app.ui.screens.HomeScreen
 import com.dayscanner.app.ui.screens.IdCardCollageScreen
 import com.dayscanner.app.ui.screens.OcrScreen
 import com.dayscanner.app.ui.screens.PageEditorScreen
+import com.dayscanner.app.ui.screens.PassportStudioScreen
 import com.dayscanner.app.ui.screens.PdfToolsScreen
 import com.dayscanner.app.ui.screens.SettingsScreen
 import com.dayscanner.app.ui.screens.SignatureScreen
@@ -418,6 +419,15 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onBack = { vm.navigate(AppRoute.Home) },
                         onImportUris = vm::copyUrisToTilePaths,
                         onSaveCollage = vm::composeSmartCollageDocument
+                    )
+                }
+                is AppRoute.PassportStudio -> {
+                    PassportStudioScreen(
+                        onBack = { vm.navigate(AppRoute.Home) },
+                        onImportPhotos = vm::copyPassportUris,
+                        onRemoveBackground = vm::removePortraitBg,
+                        onSavePortraitToGallery = vm::savePortraitToGallery,
+                        onExportSheet = vm::exportPassportSheet
                     )
                 }
                 is AppRoute.Settings -> {

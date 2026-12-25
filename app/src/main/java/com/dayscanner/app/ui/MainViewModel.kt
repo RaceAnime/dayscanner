@@ -22,9 +22,14 @@ import com.dayscanner.app.data.ScanDocument
 import com.dayscanner.app.data.ScanPage
 import com.dayscanner.app.data.SignatureAsset
 import com.dayscanner.app.data.SortOrder
+import com.dayscanner.app.engine.BgRemover
 import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.OcrEngine
 import com.dayscanner.app.engine.OcrLanguage
+import com.dayscanner.app.engine.PassportPaper
+import com.dayscanner.app.engine.PassportPhotoItem
+import com.dayscanner.app.engine.PassportSheetOptions
+import com.dayscanner.app.engine.PassportSheetRenderer
 import com.dayscanner.app.engine.PdfEngine
 import com.dayscanner.app.engine.PrintHelper
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +54,7 @@ sealed class AppRoute {
         val initialPaths: List<String> = emptyList(),
         val suggestedTitle: String = ""
     ) : AppRoute()
+    data object PassportStudio : AppRoute()
     data object Settings : AppRoute()
 }
 
@@ -1044,6 +1050,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             toast("Saved $saved separate PDF(s) to Downloads/Dayscanner")
+        }
+    }
+
+    fun copyPassportUris(uris: List<Uri>, onReady: (List<String>) -> Unit) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Loading ${uris.size} photo(s)…") }
+            val paths = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    val dest = File(repo.cameraCacheDir, "pp_${System.currentTimeMillis()}_${UUID.randomUUID()}.jpg")
+                    if (ImageProcessor.copyUriToFile(appContext(), uri, dest, 2600)) dest.absolutePath else null
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            onReady(paths)
+        }
+    }
+
+    fun removePortraitBg(item: PassportPhotoItem, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Removing background offline…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = ImageProcessor.decodeSampled(item.originalPath, 2200)
+                        ?: error("Photo missing")
+                    val cutout = BgRemover.removeBackgroundToTransparent(src)
+                    src.recycle()
+                    val dest = File(repo.cameraCacheDir, "cut_${item.id}_${System.currentTimeMillis()}.png")
+                    ImageProcessor.savePng(cutout, dest)
+                    cutout.recycle()
+                    dest.absolutePath
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { path ->
+                onReady(path)
+                toast("Background removed!")
+            }.onFailure { err ->
+                toast("BG removal failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun savePortraitToGallery(item: PassportPhotoItem) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Saving HD portrait…") }
+            val ok = withContext(Dispatchers.IO) {
+                val tw = 1200
+                val th = ((item.heightMm / item.widthMm) * tw).toInt().coerceIn(600, 1800)
+                val bmp = PassportSheetRenderer.renderCroppedPortrait(item, tw, th) ?: return@withContext false
+                val isClear = item.bgColor == android.graphics.Color.TRANSPARENT && item.useCutout
+                val ext = if (isClear) "png" else "jpg"
+                val mime = if (isClear) "image/png" else "image/jpeg"
+                val tmp = File(repo.exportsDir, "Passport_${System.currentTimeMillis()}.$ext")
+                if (isClear) ImageProcessor.savePng(bmp, tmp) else ImageProcessor.saveJpeg(bmp, tmp, 96)
+                bmp.recycle()
+                PdfEngine.saveToGallery(appContext(), tmp, tmp.name, mime) != null
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            toast(if (ok) "Saved HD portrait to Pictures/Dayscanner" else "Could not save portrait")
+        }
+    }
+
+    fun exportPassportSheet(items: List<PassportPhotoItem>, opts: PassportSheetOptions, mode: String) {
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Rendering 300 DPI ${opts.paper.label} sheet…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sheets = PassportSheetRenderer.renderSheetPages(items, opts, dpiScale = 1.0f)
+                    if (sheets.isEmpty()) error("No sheets rendered")
+                    val docId = UUID.randomUUID().toString()
+                    val tempPages = mutableListOf<ScanPage>()
+                    sheets.forEachIndexed { idx, bmp ->
+                        val f = File(repo.exportsDir, "PassportSheet_${System.currentTimeMillis()}_${idx + 1}.jpg")
+                        ImageProcessor.saveJpeg(bmp, f, 95)
+                        bmp.recycle()
+                        if (mode == "jpg") {
+                            PdfEngine.saveToGallery(appContext(), f, f.name, "image/jpeg")
+                        }
+                        tempPages += ScanPage(originalPath = f.absolutePath, processedPath = f.absolutePath)
+                    }
+                    if (mode == "jpg") return@runCatching null to sheets.size
+
+                    // Exact physical paper size in points (1 mm = 72/25.4 pt) with ZERO extra margin!
+                    val pdfOut = File(repo.exportsDir, "PassportSheet_${opts.paper.id}_${System.currentTimeMillis()}.pdf")
+                    val pdf = com.tom_roush.pdfbox.pdmodel.PDDocument()
+                    val ptW = opts.paper.widthMm * (72f / 25.4f)
+                    val ptH = opts.paper.heightMm * (72f / 25.4f)
+                    try {
+                        tempPages.forEach { sp ->
+                            val rect = com.tom_roush.pdfbox.pdmodel.common.PDRectangle(ptW, ptH)
+                            val pg = com.tom_roush.pdfbox.pdmodel.PDPage(rect)
+                            pdf.addPage(pg)
+                            val pdImg = java.io.FileInputStream(File(sp.processedPath)).use { fis ->
+                                com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory.createFromStream(pdf, fis)
+                            }
+                            com.tom_roush.pdfbox.pdmodel.PDPageContentStream(pdf, pg).use { cs ->
+                                cs.drawImage(pdImg, 0f, 0f, ptW, ptH)
+                            }
+                        }
+                        pdf.save(pdfOut)
+                    } finally {
+                        pdf.close()
+                    }
+                    if (mode == "pdf") {
+                        PdfEngine.saveToDownloads(appContext(), pdfOut, pdfOut.name, "application/pdf")
+                    }
+                    pdfOut to sheets.size
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { (pdfFile, count) ->
+                when (mode) {
+                    "jpg" -> toast("Saved $count HD sheet(s) to Pictures/Dayscanner")
+                    "print" -> pdfFile?.let { PrintHelper.printPdf(appContext(), it, "Passport Sheet") }
+                    else -> pdfFile?.let { toast("Saved 300 DPI PDF (${it.name}) to Downloads/Dayscanner") }
+                }
+            }.onFailure { err ->
+                toast("Sheet export failed: ${err.localizedMessage ?: "error"}")
+            }
         }
     }
 
