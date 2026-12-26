@@ -13,6 +13,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,11 +36,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PictureAsPdf
@@ -47,9 +50,14 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.TextSnippet
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,6 +79,7 @@ import androidx.compose.ui.unit.sp
 import com.dayscanner.app.engine.FileFormatKind
 import com.dayscanner.app.engine.ParsedFilePreview
 import com.dayscanner.app.engine.ParsedSheet
+import com.dayscanner.app.engine.ParsedSlide
 import com.dayscanner.app.ui.components.CyanGradientButton
 import com.dayscanner.app.ui.components.FormatBadge
 import com.dayscanner.app.ui.components.GlassCard
@@ -111,7 +120,11 @@ fun UniversalFilesScreen(
     onExportSheetCsv: (ParsedSheet, String) -> Unit,
     onSaveText: (String, String) -> Unit,
     onShareText: (String) -> Unit,
-    onOpenEbookLibrary: () -> Unit = {}
+    onOpenEbookLibrary: () -> Unit = {},
+    onSaveEditedText: (ParsedFilePreview, String) -> Unit = { _, _ -> },
+    onSaveEditedSheets: (ParsedFilePreview, List<ParsedSheet>) -> Unit = { _, _ -> },
+    onSaveEditedDocx: (ParsedFilePreview, List<Pair<String, Boolean>>) -> Unit = { _, _ -> },
+    onSaveEditedPptx: (ParsedFilePreview, List<ParsedSlide>) -> Unit = { _, _ -> }
 ) {
     val openAnyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -230,7 +243,11 @@ fun UniversalFilesScreen(
                         onExportSheetCsv(sheet, active.fileName.substringBeforeLast('.'))
                     },
                     onSaveText = { onSaveText(active.fileName.substringBeforeLast('.'), active.plainText) },
-                    onShareText = { onShareText(active.plainText) }
+                    onShareText = { onShareText(active.plainText) },
+                    onSaveEditedText = { txt -> onSaveEditedText(active, txt) },
+                    onSaveEditedSheets = { sh -> onSaveEditedSheets(active, sh) },
+                    onSaveEditedDocx = { ps -> onSaveEditedDocx(active, ps) },
+                    onSaveEditedPptx = { sl -> onSaveEditedPptx(active, sl) }
                 )
             }
         }
@@ -507,10 +524,15 @@ private fun FilePreviewContent(
     onExportSvgPng: (Boolean) -> Unit,
     onExportSheetCsv: (ParsedSheet) -> Unit,
     onSaveText: () -> Unit,
-    onShareText: () -> Unit
+    onShareText: () -> Unit,
+    onSaveEditedText: (String) -> Unit = {},
+    onSaveEditedSheets: (List<ParsedSheet>) -> Unit = {},
+    onSaveEditedDocx: (List<Pair<String, Boolean>>) -> Unit = {},
+    onSaveEditedPptx: (List<ParsedSlide>) -> Unit = {}
 ) {
     var activeSheetIdx by remember(preview.cachedPath) { mutableIntStateOf(0) }
     var darkChecker by remember { mutableStateOf(false) }
+    var showEditor by remember(preview.cachedPath) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Format badge row + quick actions
@@ -523,7 +545,8 @@ private fun FilePreviewContent(
         ) {
             val accent = Color(android.graphics.Color.parseColor(preview.kind.accentHex))
             FormatBadge(preview.kind.label.uppercase(), accent)
-            GlassChip("Import to Docs", selected = true, icon = Icons.Rounded.AutoAwesome, onClick = onConvertToDoc)
+            GlassChip("Edit", selected = true, icon = Icons.Rounded.Edit, onClick = { showEditor = true })
+            GlassChip("Import to Docs", selected = false, icon = Icons.Rounded.AutoAwesome, onClick = onConvertToDoc)
             GlassChip("Export PDF", selected = false, icon = Icons.Rounded.PictureAsPdf, onClick = onExportPdf)
             if (preview.kind == FileFormatKind.SVG) {
                 GlassChip("PNG (Clear)", selected = false, icon = Icons.Rounded.Download) { onExportSvgPng(true) }
@@ -863,5 +886,337 @@ private fun FilePreviewContent(
             }
         }
         Spacer(Modifier.height(14.dp))
+    }
+
+    if (showEditor) {
+        UniversalFileEditorDialog(
+            preview = preview,
+            activeSheetIdx = activeSheetIdx,
+            onDismiss = { showEditor = false },
+            onSaveText = { txt ->
+                showEditor = false
+                onSaveEditedText(txt)
+            },
+            onSaveSheets = { sh ->
+                showEditor = false
+                onSaveEditedSheets(sh)
+            },
+            onSaveDocx = { ps ->
+                showEditor = false
+                onSaveEditedDocx(ps)
+            },
+            onSavePptx = { sl ->
+                showEditor = false
+                onSaveEditedPptx(sl)
+            }
+        )
+    }
+}
+
+@Composable
+private fun UniversalFileEditorDialog(
+    preview: ParsedFilePreview,
+    activeSheetIdx: Int,
+    onDismiss: () -> Unit,
+    onSaveText: (String) -> Unit,
+    onSaveSheets: (List<ParsedSheet>) -> Unit,
+    onSaveDocx: (List<Pair<String, Boolean>>) -> Unit,
+    onSavePptx: (List<ParsedSlide>) -> Unit
+) {
+    when (preview.kind) {
+        FileFormatKind.SVG, FileFormatKind.TEXT -> {
+            val initial = remember(preview.cachedPath) {
+                if (preview.kind == FileFormatKind.SVG) {
+                    runCatching { File(preview.cachedPath).readText(Charsets.UTF_8) }.getOrDefault(preview.plainText)
+                } else {
+                    preview.plainText
+                }
+            }
+            var draft by remember(preview.cachedPath) { mutableStateOf(initial) }
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text(if (preview.kind == FileFormatKind.SVG) "Edit SVG Source" else "Edit Text File") },
+                text = {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        modifier = Modifier.fillMaxWidth().height(320.dp),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                        label = { Text(preview.fileName) }
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { onSaveText(draft) }) {
+                        Text(if (preview.kind == FileFormatKind.SVG) "Save & Render" else "Save File", color = DayColors.CyanPrimary)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+            )
+        }
+
+        FileFormatKind.XLSX, FileFormatKind.XLS, FileFormatKind.CSV -> {
+            var sheetsDraft by remember(preview.cachedPath) {
+                mutableStateOf(
+                    preview.sheets.ifEmpty { listOf(ParsedSheet("Sheet1", listOf(listOf("", "")))) }
+                        .map { s -> s.copy(rows = s.rows.map { it.toList() }.ifEmpty { listOf(listOf("")) }) }
+                )
+            }
+            val safeIdx = activeSheetIdx.coerceIn(0, sheetsDraft.lastIndex)
+            val sheet = sheetsDraft[safeIdx]
+            var editCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+            var cellDraft by remember { mutableStateOf("") }
+
+            fun updateCell(r: Int, c: Int, v: String) {
+                sheetsDraft = sheetsDraft.mapIndexed { si, s ->
+                    if (si != safeIdx) s else {
+                        val newRows = s.rows.mapIndexed { ri, row ->
+                            if (ri != r) row else row.mapIndexed { ci, old -> if (ci == c) v else old }
+                        }
+                        s.copy(rows = newRows)
+                    }
+                }
+            }
+
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("Edit ${sheet.name}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassChip("+ Row", false, Icons.Rounded.Add) {
+                                val cols = sheet.rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 2
+                                sheetsDraft = sheetsDraft.mapIndexed { si, s ->
+                                    if (si != safeIdx) s else s.copy(rows = s.rows + listOf(List(cols) { "" }))
+                                }
+                            }
+                            GlassChip("+ Col", false, Icons.Rounded.Add) {
+                                sheetsDraft = sheetsDraft.mapIndexed { si, s ->
+                                    if (si != safeIdx) s else s.copy(rows = s.rows.map { it + "" })
+                                }
+                            }
+                        }
+                        Text("Tap any cell to edit:", style = MaterialTheme.typography.labelMedium, color = DayColors.InkMuted)
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().height(260.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(sheet.rows.size.coerceAtMost(80)) { rIdx ->
+                                val row = sheet.rows[rIdx]
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    row.forEachIndexed { cIdx, value ->
+                                        Box(
+                                            modifier = Modifier
+                                                .width(96.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (rIdx == 0) DayColors.CyanContainer else Color(0x1800899D))
+                                                .border(0.5.dp, DayColors.GlassHairline, RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    editCell = rIdx to cIdx
+                                                    cellDraft = value
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 7.dp)
+                                        ) {
+                                            Text(
+                                                value.ifBlank { "—" },
+                                                fontSize = 11.sp,
+                                                fontWeight = if (rIdx == 0) FontWeight.Bold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = DayColors.DeepTeal
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { onSaveSheets(sheetsDraft) }) {
+                        Text("Save .xlsx", color = DayColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+            )
+
+            editCell?.let { (r, c) ->
+                AlertDialog(
+                    onDismissRequest = { editCell = null },
+                    title = { Text("Edit Cell R${r + 1}C${c + 1}") },
+                    text = {
+                        OutlinedTextField(
+                            value = cellDraft,
+                            onValueChange = { cellDraft = it },
+                            singleLine = false,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            updateCell(r, c, cellDraft)
+                            editCell = null
+                        }) { Text("Apply", color = DayColors.CyanPrimary) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { editCell = null }) { Text("Cancel") }
+                    }
+                )
+            }
+        }
+
+        FileFormatKind.DOCX, FileFormatKind.DOC -> {
+            var paras by remember(preview.cachedPath) {
+                val base = preview.paragraphs.ifEmpty {
+                    preview.plainText.lines().filter { it.isNotBlank() }.map { it to false }
+                }.ifEmpty { listOf("" to false) }
+                mutableStateOf(base)
+            }
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("Edit Word Document") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassChip("+ Paragraph", false, Icons.Rounded.Add) {
+                            paras = paras + ("" to false)
+                        }
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().height(290.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(paras.size) { idx ->
+                                val (txt, isH) = paras[idx]
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0x1400899D))
+                                        .padding(8.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        GlassChip(if (isH) "Heading" else "Body", selected = isH) {
+                                            paras = paras.mapIndexed { i, p -> if (i == idx) p.copy(second = !p.second) else p }
+                                        }
+                                        if (paras.size > 1) {
+                                            IconButton(onClick = { paras = paras.filterIndexed { i, _ -> i != idx } }) {
+                                                Icon(Icons.Rounded.Delete, "Remove", tint = DayColors.Danger, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = txt,
+                                        onValueChange = { v ->
+                                            paras = paras.mapIndexed { i, p -> if (i == idx) p.copy(first = v) else p }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = if (isH) FontWeight.Bold else FontWeight.Normal
+                                        ),
+                                        maxLines = 5
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { onSaveDocx(paras) }) {
+                        Text("Save .docx", color = DayColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+            )
+        }
+
+        FileFormatKind.PPTX, FileFormatKind.PPT -> {
+            var slidesDraft by remember(preview.cachedPath) {
+                val base = preview.slides.ifEmpty {
+                    listOf(ParsedSlide(1, preview.fileName.substringBeforeLast('.'), emptyList()))
+                }
+                mutableStateOf(base)
+            }
+            var activeIdx by remember { mutableIntStateOf(0) }
+            val safeIdx = activeIdx.coerceIn(0, slidesDraft.lastIndex)
+            val slide = slidesDraft[safeIdx]
+
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("Edit Presentation (${slidesDraft.size} slides)") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            slidesDraft.forEachIndexed { i, _ ->
+                                GlassChip("S${i + 1}", selected = i == safeIdx) { activeIdx = i }
+                            }
+                            GlassChip("+ Slide", false, Icons.Rounded.Add) {
+                                val next = ParsedSlide(slidesDraft.size + 1, "New Slide", listOf("Point 1"))
+                                slidesDraft = slidesDraft + next
+                                activeIdx = slidesDraft.lastIndex
+                            }
+                        }
+                        OutlinedTextField(
+                            value = slide.title,
+                            onValueChange = { v ->
+                                slidesDraft = slidesDraft.mapIndexed { i, s -> if (i == safeIdx) s.copy(title = v) else s }
+                            },
+                            label = { Text("Slide ${safeIdx + 1} Title") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = slide.bullets.joinToString("\n"),
+                            onValueChange = { v ->
+                                val lines = v.lines().map { it.trimStart('•', '-', ' ') }.filter { it.isNotBlank() }
+                                slidesDraft = slidesDraft.mapIndexed { i, s -> if (i == safeIdx) s.copy(bullets = lines) else s }
+                            },
+                            label = { Text("Bullets (one per line)") },
+                            modifier = Modifier.fillMaxWidth().height(170.dp)
+                        )
+                        if (slidesDraft.size > 1) {
+                            TextButton(
+                                onClick = {
+                                    slidesDraft = slidesDraft.filterIndexed { i, _ -> i != safeIdx }
+                                        .mapIndexed { i, s -> s.copy(index = i + 1) }
+                                    activeIdx = (safeIdx - 1).coerceAtLeast(0)
+                                }
+                            ) {
+                                Text("Delete This Slide", color = DayColors.Danger, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { onSavePptx(slidesDraft) }) {
+                        Text("Save .pptx", color = DayColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+            )
+        }
+
+        else -> onDismiss()
     }
 }

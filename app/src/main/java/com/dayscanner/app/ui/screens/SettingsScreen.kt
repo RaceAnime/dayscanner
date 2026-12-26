@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +57,24 @@ fun SettingsScreen(
         Text("Tune Dayscanner defaults & privacy", style = MaterialTheme.typography.bodyMedium)
 
         Spacer(Modifier.height(16.dp))
+
+        // Appearance (Dark Mode toggle!)
+        GlassCard(shape = RoundedCornerShape(22.dp), strong = true, contentPadding = PaddingValues(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.DarkMode, contentDescription = null, tint = DayColors.CyanPrimary)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Dark Mode", style = MaterialTheme.typography.titleMedium)
+                    Text("Obsidian frosted glass with cyan glow", style = MaterialTheme.typography.labelMedium)
+                }
+                Switch(
+                    checked = settings.darkMode,
+                    onCheckedChange = { onUpdate(settings.copy(darkMode = it)) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         // Scanning defaults
         GlassCard(shape = RoundedCornerShape(22.dp), strong = true, contentPadding = PaddingValues(16.dp), modifier = Modifier.fillMaxWidth()) {

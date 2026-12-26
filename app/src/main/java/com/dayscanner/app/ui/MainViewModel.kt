@@ -33,8 +33,10 @@ import com.dayscanner.app.engine.FileFormatKind
 import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.OcrEngine
 import com.dayscanner.app.engine.OcrLanguage
+import com.dayscanner.app.engine.OfficeWriters
 import com.dayscanner.app.engine.ParsedFilePreview
 import com.dayscanner.app.engine.ParsedSheet
+import com.dayscanner.app.engine.ParsedSlide
 import com.dayscanner.app.engine.PassportPaper
 import com.dayscanner.app.engine.PassportPhotoItem
 import com.dayscanner.app.engine.PassportSheetOptions
@@ -1992,6 +1994,132 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         saveTextToDownloads(doc.title, text)
+    }
+
+    // ---------------------------------------------------------------------
+    // Universal File Hub In-App Editors (Save edited DOCX/XLSX/PPTX/SVG/TXT)
+    // ---------------------------------------------------------------------
+    fun saveEditedText(preview: ParsedFilePreview, newText: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val base = preview.fileName.substringBeforeLast('.').ifBlank { "edited" }
+                val ext = preview.fileName.substringAfterLast('.', "txt").lowercase()
+                    .takeIf { it in listOf("txt", "md", "json", "html", "htm", "csv", "svg") } ?: "txt"
+                val out = File(repo.exportsDir, safeFileName("${base}_edited", ext))
+                out.writeText(newText, Charsets.UTF_8)
+                val mime = when (ext) {
+                    "svg" -> "image/svg+xml"
+                    "csv" -> "text/csv"
+                    "json" -> "application/json"
+                    "html", "htm" -> "text/html"
+                    "md" -> "text/markdown"
+                    else -> "text/plain"
+                }
+                PdfEngine.saveToDownloads(appContext(), out, out.name, mime)
+                val updated = if (preview.kind == FileFormatKind.SVG) {
+                    UniversalFileEngine.parseFile(out, out.name, FileFormatKind.SVG, repo.cameraCacheDir)
+                } else {
+                    preview.copy(
+                        fileName = out.name,
+                        cachedPath = out.absolutePath,
+                        plainText = newText,
+                        paragraphs = newText.lines().map { it to false }
+                    )
+                }
+                _state.update { it.copy(filePreview = updated) }
+                out
+            }.onSuccess {
+                toast("Saved ${it.name} to Downloads/Dayscanner")
+            }.onFailure { err ->
+                toast("Save failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun saveEditedSheets(preview: ParsedFilePreview, editedSheets: List<ParsedSheet>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val base = preview.fileName.substringBeforeLast('.').ifBlank { "workbook" }
+                val out = File(repo.exportsDir, safeFileName("${base}_edited", "xlsx"))
+                OfficeWriters.writeXlsx(editedSheets, out)
+                PdfEngine.saveToDownloads(
+                    appContext(),
+                    out,
+                    out.name,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+                val updated = preview.copy(
+                    fileName = out.name,
+                    cachedPath = out.absolutePath,
+                    sheets = editedSheets,
+                    summary = "${editedSheets.size} sheet(s) · Edited"
+                )
+                _state.update { it.copy(filePreview = updated) }
+                out
+            }.onSuccess {
+                toast("Saved ${it.name} to Downloads/Dayscanner")
+            }.onFailure { err ->
+                toast("Excel save failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun saveEditedDocx(preview: ParsedFilePreview, editedParagraphs: List<Pair<String, Boolean>>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val base = preview.fileName.substringBeforeLast('.').ifBlank { "document" }
+                val out = File(repo.exportsDir, safeFileName("${base}_edited", "docx"))
+                OfficeWriters.writeDocx(editedParagraphs, out)
+                PdfEngine.saveToDownloads(
+                    appContext(),
+                    out,
+                    out.name,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                )
+                val updated = preview.copy(
+                    fileName = out.name,
+                    cachedPath = out.absolutePath,
+                    paragraphs = editedParagraphs,
+                    plainText = editedParagraphs.joinToString("\n\n") { it.first },
+                    renderedPagePaths = emptyList(),
+                    summary = "${editedParagraphs.size} paragraph(s) · Edited"
+                )
+                _state.update { it.copy(filePreview = updated) }
+                out
+            }.onSuccess {
+                toast("Saved ${it.name} to Downloads/Dayscanner")
+            }.onFailure { err ->
+                toast("Word save failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun saveEditedPptx(preview: ParsedFilePreview, editedSlides: List<ParsedSlide>) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Saving edited PowerPoint…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val base = preview.fileName.substringBeforeLast('.').ifBlank { "presentation" }
+                    val out = File(repo.exportsDir, safeFileName("${base}_edited", "pptx"))
+                    OfficeWriters.writePptx(editedSlides, out)
+                    PdfEngine.saveToDownloads(
+                        appContext(),
+                        out,
+                        out.name,
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    )
+                    val refreshed = UniversalFileEngine.parseFile(out, out.name, FileFormatKind.PPTX, repo.cameraCacheDir)
+                    _state.update { it.copy(filePreview = refreshed) }
+                    out
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess {
+                toast("Saved ${it.name} to Downloads/Dayscanner")
+            }.onFailure { err ->
+                toast("PPTX save failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
     }
 
     // ---------------------------------------------------------------------

@@ -198,13 +198,23 @@ fun GlassCard(
     content: @Composable BoxScope.() -> Unit
 ) {
     val bg = if (strong) DayColors.GlassSurfaceStrong else DayColors.GlassSurface
-    val rim = Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = 0.96f),
-            DayColors.CyanSoft.copy(alpha = 0.28f),
-            Color.White.copy(alpha = 0.68f)
+    val rim = if (DayColors.isDark) {
+        Brush.linearGradient(
+            colors = listOf(
+                Color(0x4067E8F9),
+                Color(0x18FFFFFF),
+                Color(0x2822D3EE)
+            )
         )
-    )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.96f),
+                DayColors.CyanSoft.copy(alpha = 0.28f),
+                Color.White.copy(alpha = 0.68f)
+            )
+        )
+    }
     Box(
         modifier = modifier
             .then(if (onClick != null) Modifier.bouncyClickable(pressedScale = 0.975f, onClick = onClick) else Modifier)
@@ -280,12 +290,12 @@ fun GlassChip(
     onClick: () -> Unit
 ) {
     val bg by animateColorAsState(
-        if (selected) DayColors.CyanPrimary else Color.White.copy(alpha = 0.78f),
+        if (selected) DayColors.CyanPrimary else if (DayColors.isDark) Color(0xFF142A36) else Color.White.copy(alpha = 0.78f),
         animationSpec = tween(220),
         label = "chipBg"
     )
     val fg by animateColorAsState(
-        if (selected) Color.White else DayColors.DeepTeal,
+        if (selected) (if (DayColors.isDark) Color(0xFF04222B) else Color.White) else DayColors.DeepTeal,
         animationSpec = tween(220),
         label = "chipFg"
     )
@@ -355,13 +365,11 @@ fun QuickActionOrb(
                 .clip(CircleShape)
                 .background(
                     Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.92f),
-                            containerColor
-                        )
+                        if (DayColors.isDark) listOf(Color(0xFF193544), Color(0xFF102430))
+                        else listOf(Color.White.copy(alpha = 0.92f), containerColor)
                     )
                 )
-                .border(1.2.dp, Color.White.copy(alpha = 0.95f), CircleShape),
+                .border(1.2.dp, if (DayColors.isDark) Color(0x3867E8F9) else Color.White.copy(alpha = 0.95f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(23.dp))
@@ -394,10 +402,11 @@ fun GlassIconButton(
             .clip(CircleShape)
             .background(
                 Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.95f), Color.White.copy(alpha = 0.78f))
+                    if (DayColors.isDark) listOf(Color(0xFF193444), Color(0xFF10232F))
+                    else listOf(Color.White.copy(alpha = 0.95f), Color.White.copy(alpha = 0.78f))
                 )
             )
-            .border(1.dp, Color.White.copy(alpha = 0.98f), CircleShape),
+            .border(1.dp, if (DayColors.isDark) Color(0x3867E8F9) else Color.White.copy(alpha = 0.98f), CircleShape),
         contentAlignment = Alignment.Center
     ) {
         Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(20.dp))

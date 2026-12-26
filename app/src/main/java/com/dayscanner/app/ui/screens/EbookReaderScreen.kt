@@ -56,6 +56,8 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.FormatUnderlined
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Search
@@ -100,6 +102,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.dayscanner.app.engine.EbookAnnotation
 import com.dayscanner.app.engine.EbookMeta
 import com.dayscanner.app.engine.ReaderFont
@@ -217,6 +222,29 @@ fun EbookReaderScreen(
         it.chapterIdx == chapterIdx && kotlin.math.abs(it.scrollFraction - scrollFraction) < 0.08f
     }
 
+    // True immersive full-screen toggle (hides status & navigation bars while reading!)
+    DisposableEffect(settings.fullScreen) {
+        val activity = context as? android.app.Activity
+        val window = activity?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (settings.fullScreen) {
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            val w = (context as? android.app.Activity)?.window
+            if (w != null) {
+                WindowCompat.getInsetsController(w, w.decorView)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
     fun saveProgressThrottled(ch: Int, frac: Float, force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (force || now - lastSaveMs > 900L) {
@@ -240,42 +268,38 @@ fun EbookReaderScreen(
     }
 
     fun injectReaderJs(wv: WebView, jumpFraction: Float? = null) {
-        val s = settings
+        val s = latestSettings
         val css = buildString {
+            append("@font-face { font-family: 'OpenDyslexic'; src: url('file:///android_asset/fonts/OpenDyslexic-Regular.otf') format('opentype'); font-weight: normal; font-style: normal; } ")
             append("html, body { background: ").append(s.theme.bgHex)
             append(" !important; color: ").append(s.theme.fgHex)
             append(" !important; font-family: ").append(s.font.cssFamily)
             append(" !important; font-size: ").append(s.fontSizePx)
             append("px !important; line-height: ").append(s.lineHeight)
             append(" !important; margin: 0 !important; padding: 0 !important; -webkit-text-size-adjust: 100%; } ")
-            append("body { box-sizing: border-box !important; ")
             if (s.pagedMode) {
-                append("overflow: hidden !important; height: 100vh !important; ")
-                append("padding: 18px ").append(s.marginPx).append("px 22px ").append(s.marginPx).append("px !important; ")
+                append("html, body { width: 100vw !important; height: 100vh !important; overflow: hidden !important; position: relative !important; } ")
+                append("#__day_paged_viewport { position: fixed; inset: 0; overflow: hidden; box-sizing: border-box; background: ").append(s.theme.bgHex).append("; } ")
+                append("#__day_paged_wrap { box-sizing: border-box; will-change: transform; transition: transform 0.22s cubic-bezier(0.22, 0.61, 0.36, 1); } ")
             } else {
-                append("overflow-x: hidden !important; overflow-y: auto !important; ")
-                append("padding: 20px ").append(s.marginPx).append("px 72px ").append(s.marginPx).append("px !important; ")
+                append("body { box-sizing: border-box !important; overflow-x: hidden !important; overflow-y: auto !important; ")
+                append("padding: 20px ").append(s.marginPx).append("px 76px ").append(s.marginPx).append("px !important; } ")
             }
-            append("} ")
+            append("p, li, blockquote, dd, div, span { font-family: ").append(s.font.cssFamily).append(" !important; } ")
             append("p, li, blockquote, dd, div { color: inherit !important; background-color: transparent !important; ")
             append("text-align: ").append(if (s.justify) "justify" else "left").append("; ")
             append("word-wrap: break-word; overflow-wrap: break-word; } ")
             append("p { margin-top: 0 !important; margin-bottom: ").append(s.paragraphGapEm).append("em !important; } ")
-            append("h1, h2, h3, h4, h5, h6 { color: ").append(s.theme.fgHex).append(" !important; line-height: 1.3 !important; } ")
+            append("h1, h2, h3, h4, h5, h6 { color: ").append(s.theme.fgHex).append(" !important; line-height: 1.3 !important; break-after: avoid; } ")
             append("a { color: ").append(s.theme.linkHex).append(" !important; } ")
-            append("img, svg, canvas, video { max-width: 100% !important; height: auto !important; } ")
+            append("img, svg, canvas, video { max-width: 100% !important; height: auto !important; break-inside: avoid; } ")
             append("pre, code { white-space: pre-wrap !important; font-family: 'Courier New', monospace !important; } ")
             append("table { max-width: 100% !important; border-collapse: collapse !important; display: block; overflow-x: auto; } ")
-            if (s.pagedMode) {
-                append("#__day_paged_wrap { box-sizing: border-box; height: calc(100vh - 40px); ")
-                append("column-width: calc(100vw - ").append(s.marginPx * 2).append("px); ")
-                append("column-gap: ").append(s.marginPx * 2).append("px; column-fill: auto; } ")
-            }
             append("mark.day-hl { border-radius: 3px; padding: 0 1px; color: #0F172A !important; } ")
             append("span.day-ul { border-bottom-width: 2.5px; border-bottom-style: solid; text-decoration: none; } ")
         }
 
-        val annJson = buildAnnotationsJson(chapterIdx)
+        val annJson = buildAnnotationsJson(latestChapterIdx)
         val cssEsc = JSONObject.quote(css)
         val jumpVal = jumpFraction?.let { String.format(java.util.Locale.US, "%.4f", it.coerceIn(0f, 1f)) } ?: "null"
 
@@ -293,16 +317,33 @@ fun EbookReaderScreen(
                 }
                 st.textContent = $cssEsc;
 
-                // Wrap or unwrap body children for CSS multi-column pagination
+                // Ensure viewport meta prevents WebView desktop-width zoom breaking pagination!
+                var vpMeta = document.querySelector('meta[name="viewport"]');
+                if (!vpMeta) {
+                  vpMeta = document.createElement('meta');
+                  vpMeta.name = 'viewport';
+                  (document.head || document.documentElement).appendChild(vpMeta);
+                }
+                vpMeta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+
+                // Wrap or unwrap body children inside transform-translated multi-column viewport
+                var vp = document.getElementById('__day_paged_viewport');
                 var wrap = document.getElementById('__day_paged_wrap');
-                if (paged && !wrap) {
-                  wrap = document.createElement('div');
-                  wrap.id = '__day_paged_wrap';
-                  while (document.body.firstChild) { wrap.appendChild(document.body.firstChild); }
-                  document.body.appendChild(wrap);
-                } else if (!paged && wrap) {
-                  while (wrap.firstChild) { document.body.insertBefore(wrap.firstChild, wrap); }
-                  wrap.remove();
+                if (paged) {
+                  if (!vp || !wrap) {
+                    vp = document.createElement('div');
+                    vp.id = '__day_paged_viewport';
+                    wrap = document.createElement('div');
+                    wrap.id = '__day_paged_wrap';
+                    while (document.body.firstChild) { wrap.appendChild(document.body.firstChild); }
+                    vp.appendChild(wrap);
+                    document.body.appendChild(vp);
+                  }
+                  window.scrollTo(0, 0);
+                } else if (vp && wrap) {
+                  while (wrap.firstChild) { document.body.insertBefore(wrap.firstChild, vp); }
+                  vp.remove();
+                  vp = null; wrap = null;
                 }
 
                 // Clear old annotations before re-applying
@@ -349,13 +390,57 @@ fun EbookReaderScreen(
                   }
                 }
 
-                function getPageWidth() { return Math.max(window.innerWidth, 1); }
+                // Configure rock-solid transform-based pagination geometry
+                var curPageIdx = window.__dayCurPageIdx || 0;
+                var pageStep = 1;
+                var totalPages = 1;
+
+                function layoutPages(keepIdx) {
+                  if (!paged || !vp || !wrap) return;
+                  var w = Math.max(window.innerWidth || document.documentElement.clientWidth || 360, 200);
+                  var h = Math.max(window.innerHeight || document.documentElement.clientHeight || 600, 300);
+                  var topPad = 20;
+                  var botPad = 24;
+                  var colW = Math.max(120, w - margin * 2);
+                  var gap = Math.max(24, margin * 2);
+                  var colH = Math.max(180, h - topPad - botPad);
+
+                  vp.style.padding = topPad + 'px ' + margin + 'px ' + botPad + 'px ' + margin + 'px';
+                  vp.style.width = w + 'px';
+                  vp.style.height = h + 'px';
+
+                  wrap.style.transform = 'none';
+                  wrap.style.width = colW + 'px';
+                  wrap.style.height = colH + 'px';
+                  wrap.style.columnWidth = colW + 'px';
+                  wrap.style.webkitColumnWidth = colW + 'px';
+                  wrap.style.columnGap = gap + 'px';
+                  wrap.style.webkitColumnGap = gap + 'px';
+                  wrap.style.columnFill = 'auto';
+                  wrap.style.webkitColumnFill = 'auto';
+
+                  pageStep = colW + gap;
+                  var sw = Math.max(wrap.scrollWidth, colW);
+                  totalPages = Math.max(1, Math.round((sw + gap) / pageStep));
+                  // Extra check if trailing text spilled slightly into an extra column
+                  if (wrap.scrollWidth > totalPages * pageStep - gap + 8) totalPages += 1;
+
+                  if (typeof keepIdx === 'number') curPageIdx = keepIdx;
+                  curPageIdx = Math.max(0, Math.min(totalPages - 1, curPageIdx));
+                  window.__dayCurPageIdx = curPageIdx;
+                  window.__dayPageStep = pageStep;
+                  window.__dayTotalPages = totalPages;
+
+                  wrap.style.transition = 'none';
+                  wrap.style.transform = 'translate3d(' + (-curPageIdx * pageStep) + 'px, 0, 0)';
+                  void wrap.offsetWidth;
+                  wrap.style.transition = 'transform 0.22s cubic-bezier(0.22, 0.61, 0.36, 1)';
+                }
+
                 function computeProgress() {
                   if (paged) {
-                    var pw = getPageWidth();
-                    var totalW = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, pw);
-                    var tot = Math.max(1, Math.round(totalW / pw));
-                    var cur = Math.min(tot, Math.max(1, Math.round((window.scrollX || document.documentElement.scrollLeft) / pw) + 1));
+                    var tot = window.__dayTotalPages || 1;
+                    var cur = (window.__dayCurPageIdx || 0) + 1;
                     var frac = tot <= 1 ? 0 : (cur - 1) / (tot - 1);
                     if (window.DayReader) window.DayReader.onProgress(frac, cur, tot);
                   } else {
@@ -368,16 +453,18 @@ fun EbookReaderScreen(
 
                 window.__dayJumpFraction = function(frac) {
                   if (paged) {
-                    var pw = getPageWidth();
-                    var totalW = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, pw);
-                    var tot = Math.max(1, Math.round(totalW / pw));
-                    var targetPage = Math.round(frac * (tot - 1));
-                    window.scrollTo(targetPage * pw, 0);
+                    layoutPages();
+                    var tot = window.__dayTotalPages || 1;
+                    var targetPage = Math.round(Math.max(0, Math.min(1, frac)) * (tot - 1));
+                    window.__dayCurPageIdx = targetPage;
+                    var w2 = document.getElementById('__day_paged_wrap');
+                    if (w2) w2.style.transform = 'translate3d(' + (-targetPage * (window.__dayPageStep || 1)) + 'px, 0, 0)';
+                    computeProgress();
                   } else {
                     var maxS = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
                     window.scrollTo(0, frac * maxS);
+                    setTimeout(computeProgress, 60);
                   }
-                  setTimeout(computeProgress, 60);
                 };
 
                 window.__dayTurnPage = function(dir) {
@@ -387,10 +474,8 @@ fun EbookReaderScreen(
                     setTimeout(computeProgress, 240);
                     return;
                   }
-                  var pw = getPageWidth();
-                  var totalW = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, pw);
-                  var tot = Math.max(1, Math.round(totalW / pw));
-                  var cur = Math.round((window.scrollX || document.documentElement.scrollLeft) / pw);
+                  var tot = window.__dayTotalPages || 1;
+                  var cur = window.__dayCurPageIdx || 0;
                   var next = cur + dir;
                   if (next < 0) {
                     if (window.DayReader) window.DayReader.onTapZone('prevChapter');
@@ -400,8 +485,10 @@ fun EbookReaderScreen(
                     if (window.DayReader) window.DayReader.onTapZone('nextChapter');
                     return;
                   }
-                  window.scrollTo(next * pw, 0);
-                  setTimeout(computeProgress, 60);
+                  window.__dayCurPageIdx = next;
+                  var w2 = document.getElementById('__day_paged_wrap');
+                  if (w2) w2.style.transform = 'translate3d(' + (-next * (window.__dayPageStep || 1)) + 'px, 0, 0)';
+                  computeProgress();
                 };
 
                 window.__dayClearSelection = function() {
@@ -414,6 +501,7 @@ fun EbookReaderScreen(
                   window.__dayListenersBound = true;
                   var scrollTimer = null;
                   window.addEventListener('scroll', function() {
+                    if (window.__dayPagedMode) return;
                     clearTimeout(scrollTimer);
                     scrollTimer = setTimeout(computeProgress, 110);
                   }, { passive: true });
@@ -442,12 +530,12 @@ fun EbookReaderScreen(
                     if (sel && sel.toString().trim().length >= 2) return;
 
                     // Horizontal swipe in paged mode
-                    if (window.__dayPagedMode && Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.4 && dt < 550) {
+                    if (window.__dayPagedMode && Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.25 && dt < 650) {
                       window.__dayTurnPage(dx < 0 ? 1 : -1);
                       return;
                     }
                     // Tap detection
-                    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && dt < 360) {
+                    if (Math.abs(dx) < 14 && Math.abs(dy) < 14 && dt < 380) {
                       var target = e.target;
                       if (target && target.closest && target.closest('a, button, input, select')) return;
                       var annEl = target && target.closest ? target.closest('[data-day-ann]') : null;
@@ -469,11 +557,19 @@ fun EbookReaderScreen(
                 }
 
                 window.__dayPagedMode = paged;
-                var j = $jumpVal;
-                if (j !== null) {
-                  setTimeout(function() { window.__dayJumpFraction(j); }, 80);
+                if (paged) {
+                  var j = $jumpVal;
+                  setTimeout(function() {
+                    layoutPages(j !== null ? undefined : window.__dayCurPageIdx);
+                    if (j !== null) window.__dayJumpFraction(j);
+                    else computeProgress();
+                  }, 120);
+                  // Re-measure once images/fonts settle
+                  setTimeout(function() { layoutPages(); computeProgress(); }, 380);
                 } else {
-                  setTimeout(computeProgress, 80);
+                  var j2 = $jumpVal;
+                  if (j2 !== null) setTimeout(function() { window.__dayJumpFraction(j2); }, 90);
+                  else setTimeout(computeProgress, 90);
                 }
               } catch (err) {}
             })();
@@ -621,6 +717,16 @@ fun EbookReaderScreen(
                         ): WebResourceResponse? {
                             val url = request?.url ?: return emptyResponse()
                             val scheme = url.scheme?.lowercase().orEmpty()
+                            // Allow bundled offline OpenDyslexic font from app assets!
+                            if (url.toString() == "file:///android_asset/fonts/OpenDyslexic-Regular.otf") {
+                                return runCatching {
+                                    WebResourceResponse(
+                                        "font/otf",
+                                        null,
+                                        context.assets.open("fonts/OpenDyslexic-Regular.otf")
+                                    )
+                                }.getOrNull() ?: emptyResponse()
+                            }
                             // Strict 100% offline boundary: allow ONLY local files inside this book's folder!
                             if (scheme != "file") return emptyResponse()
                             val path = url.path ?: return emptyResponse()
@@ -715,6 +821,13 @@ fun EbookReaderScreen(
                             color = themeFg.copy(alpha = 0.68f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { onUpdateSettings(settings.copy(fullScreen = !settings.fullScreen)) }) {
+                        Icon(
+                            if (settings.fullScreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                            "Full screen",
+                            tint = if (settings.fullScreen) DayColors.CyanPrimary else themeFg
                         )
                     }
                     IconButton(onClick = {
@@ -1201,6 +1314,12 @@ fun EbookReaderScreen(
                     onChange = { onUpdateSettings(settings.copy(brightness = it)) }
                 )
 
+                ToggleSettingRow(
+                    label = "Full-Screen Mode",
+                    subtitle = "Hide status & navigation bars while reading",
+                    checked = settings.fullScreen,
+                    onChange = { onUpdateSettings(settings.copy(fullScreen = it)) }
+                )
                 ToggleSettingRow(
                     label = "Paged Reading Mode",
                     subtitle = "Swipe or tap edges like a printed book",

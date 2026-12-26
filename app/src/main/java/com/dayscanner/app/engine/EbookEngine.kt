@@ -33,6 +33,7 @@ enum class ReaderFont(val id: String, val label: String, val cssFamily: String) 
     SERIF("serif", "Serif", "Georgia, 'Times New Roman', serif"),
     SANS("sans", "Sans", "-apple-system, Roboto, sans-serif"),
     CLASSIC("classic", "Book", "Palatino, 'Book Antiqua', Georgia, serif"),
+    DYSLEXIC("dyslexic", "Dyslexic", "'OpenDyslexic', sans-serif"),
     MONO("mono", "Mono", "'Courier New', monospace")
 }
 
@@ -46,6 +47,7 @@ data class ReaderSettings(
     val justify: Boolean = true,
     val pagedMode: Boolean = false,
     val enableChapterJs: Boolean = true,
+    val fullScreen: Boolean = false,
     val brightness: Float = 1.0f
 )
 
@@ -136,6 +138,7 @@ class EbookRepository(context: Context) {
             justify = o.optBoolean("justify", true),
             pagedMode = o.optBoolean("pagedMode", false),
             enableChapterJs = o.optBoolean("enableChapterJs", true),
+            fullScreen = o.optBoolean("fullScreen", false),
             brightness = o.optDouble("brightness", 1.0).toFloat().coerceIn(0.35f, 1.0f)
         )
     }.getOrDefault(ReaderSettings())
@@ -152,6 +155,7 @@ class EbookRepository(context: Context) {
                 .put("justify", s.justify)
                 .put("pagedMode", s.pagedMode)
                 .put("enableChapterJs", s.enableChapterJs)
+                .put("fullScreen", s.fullScreen)
                 .put("brightness", s.brightness.toDouble())
             settingsFile.writeText(o.toString())
         }

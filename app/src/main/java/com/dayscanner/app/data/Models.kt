@@ -126,6 +126,7 @@ data class AppSettings(
     val defaultQuality: ExportQuality = ExportQuality.HIGH,
     val includePageNumbers: Boolean = false,
     val gridView: Boolean = true,
+    val darkMode: Boolean = false,
     val sortOrder: SortOrder = SortOrder.NEWEST,
     val customFolders: List<String> = listOf("General", "ID Cards", "Receipts", "Notes")
 )

@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayscanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5100
-        versionName = "5.1.0"
+        versionCode = 5200
+        versionName = "5.2.0"
 
         vectorDrawables {
             useSupportLibrary = true

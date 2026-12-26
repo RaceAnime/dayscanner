@@ -142,6 +142,7 @@ class DocumentRepository(private val context: Context) {
                 defaultQuality = ExportQuality.fromId(o.optString("defaultQuality", ExportQuality.BALANCED.id)),
                 includePageNumbers = o.optBoolean("includePageNumbers", false),
                 gridView = o.optBoolean("gridView", true),
+                darkMode = o.optBoolean("darkMode", false),
                 sortOrder = SortOrder.fromId(o.optString("sortOrder", SortOrder.NEWEST.id)),
                 customFolders = folders
             )
@@ -156,6 +157,7 @@ class DocumentRepository(private val context: Context) {
         o.put("defaultQuality", s.defaultQuality.id)
         o.put("includePageNumbers", s.includePageNumbers)
         o.put("gridView", s.gridView)
+        o.put("darkMode", s.darkMode)
         o.put("sortOrder", s.sortOrder.id)
         val arr = JSONArray()
         s.customFolders.forEach { arr.put(it) }

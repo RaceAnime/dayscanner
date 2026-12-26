@@ -114,7 +114,17 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            DayscannerTheme {
+            val st by vm.state.collectAsState()
+            val isDark = st.settings.darkMode
+            androidx.compose.runtime.LaunchedEffect(isDark) {
+                val style = if (isDark) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+            DayscannerTheme(darkTheme = isDark) {
                 DayscannerRoot(activity = this, vm = vm)
             }
         }
@@ -276,8 +286,10 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .then(
+                    if (state.route is AppRoute.EbookReader && state.readerSettings.fullScreen) Modifier
+                    else Modifier.statusBarsPadding().navigationBarsPadding()
+                )
         ) {
             AnimatedContent(
                 targetState = state.route,
@@ -508,7 +520,11 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onExportSheetCsv = vm::exportSheetAsCsv,
                         onSaveText = vm::saveTextToDownloads,
                         onShareText = vm::sharePlainText,
-                        onOpenEbookLibrary = { vm.navigate(AppRoute.EbookLibrary) }
+                        onOpenEbookLibrary = { vm.navigate(AppRoute.EbookLibrary) },
+                        onSaveEditedText = vm::saveEditedText,
+                        onSaveEditedSheets = vm::saveEditedSheets,
+                        onSaveEditedDocx = vm::saveEditedDocx,
+                        onSaveEditedPptx = vm::saveEditedPptx
                     )
                 }
                 is AppRoute.EbookLibrary -> {
