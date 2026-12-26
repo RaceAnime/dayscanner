@@ -193,17 +193,19 @@ object FileConverterEngine {
 
             // 3) PDF -> JPG / PNG / WEBP
             isPdf -> {
-                val pageFiles = PdfEngine.renderPdfPages(context, source.uris.first(), workDir, maxPages = 60, scale = 2.0f)
-                if (pageFiles.isEmpty()) error("No readable pages in PDF")
-                pageFiles.forEachIndexed { idx, pf ->
-                    val bmp = BitmapFactory.decodeFile(pf.absolutePath) ?: return@forEachIndexed
+                val totalPages = PdfEngine.renderPdfPages(
+                    context = context,
+                    uri = source.uris.first(),
+                    maxWidth = 1800,
+                    maxPages = 60
+                ) { idx, _, bmp ->
                     val out = File(outDir, "${stem}_p${idx + 1}_${stamp}.${target.ext}")
                     saveBitmapAs(bmp, out, target, quality)
                     bmp.recycle()
-                    pf.delete()
                     results.add(out)
                 }
-                note = "Exported ${results.size} page image(s)"
+                if (results.isEmpty()) error("No readable pages in PDF")
+                note = "Exported ${results.size} of $totalPages page image(s)"
             }
 
             // 4) eBooks (EPUB/MOBI/PRC/AZW) -> TXT / HTML / EPUB / DOCX
