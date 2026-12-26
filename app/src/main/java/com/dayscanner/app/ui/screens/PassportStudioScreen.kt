@@ -50,7 +50,10 @@ import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -533,7 +536,8 @@ fun PassportStudioScreen(
             Spacer(Modifier.height(10.dp))
         }
 
-        // Sticky export action bar
+        // Sticky export action bar with direct Share (PDF or Image)
+        var showShareMenu by remember { mutableStateOf(false) }
         GlassCard(shape = RoundedCornerShape(22.dp), strong = true, elevation = 10.dp, contentPadding = PaddingValues(8.dp), modifier = Modifier.fillMaxWidth()) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 CyanGradientButton(
@@ -543,6 +547,29 @@ fun PassportStudioScreen(
                     modifier = Modifier.weight(1f),
                     onClick = { onExportSheet(items.toList(), options, "pdf") }
                 )
+                Box {
+                    GlassIconButton(Icons.Rounded.Share, "Share sheet", tint = DayColors.CyanPrimary) {
+                        if (items.isNotEmpty()) showShareMenu = true
+                    }
+                    DropdownMenu(expanded = showShareMenu, onDismissRequest = { showShareMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Share as 300 DPI PDF") },
+                            leadingIcon = { Icon(Icons.Rounded.PictureAsPdf, null, tint = DayColors.CyanPrimary) },
+                            onClick = {
+                                showShareMenu = false
+                                onExportSheet(items.toList(), options, "share_pdf")
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share as HD Image(s)") },
+                            leadingIcon = { Icon(Icons.Rounded.Share, null, tint = DayColors.DeepTeal) },
+                            onClick = {
+                                showShareMenu = false
+                                onExportSheet(items.toList(), options, "share_jpg")
+                            }
+                        )
+                    }
+                }
                 GlassIconButton(Icons.Rounded.Print, "Print sheet", tint = DayColors.CyanPrimary) {
                     if (items.isNotEmpty()) onExportSheet(items.toList(), options, "print")
                 }

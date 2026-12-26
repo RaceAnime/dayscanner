@@ -1149,6 +1149,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (sheets.isEmpty()) error("No sheets rendered")
                     val docId = UUID.randomUUID().toString()
                     val tempPages = mutableListOf<ScanPage>()
+                    val imgFiles = mutableListOf<File>()
                     sheets.forEachIndexed { idx, bmp ->
                         val f = File(repo.exportsDir, "PassportSheet_${System.currentTimeMillis()}_${idx + 1}.jpg")
                         ImageProcessor.saveJpeg(bmp, f, 95)
@@ -1156,9 +1157,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (mode == "jpg") {
                             PdfEngine.saveToGallery(appContext(), f, f.name, "image/jpeg")
                         }
+                        imgFiles += f
                         tempPages += ScanPage(originalPath = f.absolutePath, processedPath = f.absolutePath)
                     }
-                    if (mode == "jpg") return@runCatching null to sheets.size
+                    if (mode == "jpg" || mode == "share_jpg") {
+                        return@runCatching Triple(null as File?, imgFiles, sheets.size)
+                    }
 
                     // Exact physical paper size in points (1 mm = 72/25.4 pt) with ZERO extra margin!
                     val pdfOut = File(repo.exportsDir, "PassportSheet_${opts.paper.id}_${System.currentTimeMillis()}.pdf")
@@ -1184,13 +1188,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (mode == "pdf") {
                         PdfEngine.saveToDownloads(appContext(), pdfOut, pdfOut.name, "application/pdf")
                     }
-                    pdfOut to sheets.size
+                    Triple(pdfOut, imgFiles, sheets.size)
                 }
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
-            res.onSuccess { (pdfFile, count) ->
+            res.onSuccess { (pdfFile, imgFiles, count) ->
                 when (mode) {
                     "jpg" -> toast("Saved $count HD sheet(s) to Pictures/Dayscanner")
+                    "share_jpg" -> {
+                        if (imgFiles.size == 1) {
+                            shareFile(imgFiles.first(), "image/jpeg")
+                        } else if (imgFiles.isNotEmpty()) {
+                            val uris = ArrayList(
+                                imgFiles.map { f ->
+                                    FileProvider.getUriForFile(
+                                        appContext(),
+                                        "${appContext().packageName}.fileprovider",
+                                        f
+                                    )
+                                }
+                            )
+                            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                type = "image/jpeg"
+                                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            appContext().startActivity(
+                                Intent.createChooser(intent, "Share Passport Sheet(s)").apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                    }
+                    "share_pdf" -> pdfFile?.let { shareFile(it, "application/pdf") }
                     "print" -> pdfFile?.let {
                         val ms = when (opts.paper) {
                             PassportPaper.PHOTO_4X6 -> PrintAttributes.MediaSize.NA_INDEX_4X6
