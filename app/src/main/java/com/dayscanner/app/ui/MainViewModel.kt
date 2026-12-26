@@ -1564,15 +1564,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun renderPreviewBitmaps(preview: ParsedFilePreview): List<Bitmap> = when (preview.kind) {
-        FileFormatKind.SVG -> listOf(UniversalFileEngine.renderSvgHighRes(preview.cachedPath, maxDim = 2600, transparentBg = false))
-        FileFormatKind.DOCX, FileFormatKind.DOC, FileFormatKind.TEXT -> UniversalFileEngine.renderParagraphPages(
-            preview.paragraphs.ifEmpty { listOf("(Empty document)" to false) },
-            preview.fileName.substringBeforeLast('.')
-        )
-        FileFormatKind.XLSX, FileFormatKind.XLS, FileFormatKind.CSV -> preview.sheets.flatMap { UniversalFileEngine.renderSheetToPages(it) }
-        FileFormatKind.PPTX, FileFormatKind.PPT -> UniversalFileEngine.renderSlidesToPages(preview.slides)
-        else -> emptyList()
+    private fun renderPreviewBitmaps(preview: ParsedFilePreview): List<Bitmap> {
+        if (preview.renderedPagePaths.isNotEmpty()) {
+            val loaded = preview.renderedPagePaths.mapNotNull { p ->
+                File(p).takeIf { it.exists() }?.let { android.graphics.BitmapFactory.decodeFile(it.absolutePath) }
+            }
+            if (loaded.isNotEmpty()) return loaded
+        }
+        return when (preview.kind) {
+            FileFormatKind.SVG -> listOf(UniversalFileEngine.renderSvgHighRes(preview.cachedPath, maxDim = 2600, transparentBg = false))
+            FileFormatKind.DOCX, FileFormatKind.DOC, FileFormatKind.TEXT -> UniversalFileEngine.renderParagraphPages(
+                preview.paragraphs.ifEmpty { listOf("(Empty document)" to false) },
+                preview.fileName.substringBeforeLast('.')
+            )
+            FileFormatKind.XLSX, FileFormatKind.XLS, FileFormatKind.CSV -> preview.sheets.flatMap { UniversalFileEngine.renderSheetToPages(it) }
+            FileFormatKind.PPTX, FileFormatKind.PPT -> UniversalFileEngine.renderSlidesToPages(preview.slides)
+            else -> emptyList()
+        }
     }
 
     fun convertPreviewToDocument(preview: ParsedFilePreview) {

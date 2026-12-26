@@ -40,7 +40,10 @@ enum class FileFormatKind(val label: String, val ext: String, val accentHex: Str
 
 data class ParsedSheet(
     val name: String,
-    val rows: List<List<String>>
+    val rows: List<List<String>>,
+    val cellStyles: Map<Pair<Int, Int>, CellStyleInfo> = emptyMap(),
+    val colWidths: List<Float> = emptyList(),
+    val mergedRanges: List<MergedCellRange> = emptyList()
 )
 
 data class ParsedSlide(
@@ -61,7 +64,8 @@ data class ParsedFilePreview(
     val paragraphs: List<Pair<String, Boolean>> = emptyList(), // (text, isHeading)
     val sheets: List<ParsedSheet> = emptyList(),
     val slides: List<ParsedSlide> = emptyList(),
-    val svgPreviewPath: String? = null
+    val svgPreviewPath: String? = null,
+    val renderedPagePaths: List<String> = emptyList()
 )
 
 /**
@@ -171,7 +175,7 @@ object UniversalFileEngine {
         }
         return when (kind) {
             FileFormatKind.SVG -> parseSvg(file, displayName, workDir)
-            FileFormatKind.DOCX -> parseDocx(file, displayName)
+            FileFormatKind.DOCX -> parseDocx(file, displayName, workDir)
             FileFormatKind.DOC -> LegacyOfficeParser.parseDoc(file, displayName)
             FileFormatKind.XLSX -> parseXlsx(file, displayName)
             FileFormatKind.XLS -> LegacyOfficeParser.parseXls(file, displayName)
@@ -366,78 +370,30 @@ object UniversalFileEngine {
     }
 
     // ---------------------------------------------------------------------
-    // Word (.docx) OOXML reader
+    // Word (.docx) — TRUE styled A4 page canvas renderer!
     // ---------------------------------------------------------------------
-    private fun parseDocx(file: File, displayName: String): ParsedFilePreview {
-        val paras = mutableListOf<Pair<String, Boolean>>()
-        ZipFile(file).use { zip ->
-            val docEntry = zip.getEntry("word/document.xml") ?: error("Invalid DOCX file")
-            zip.getInputStream(docEntry).use { ins ->
-                val parser = newXmlParser(ins)
-                var inPara = false
-                var inStyle = false
-                var isHeading = false
-                val buf = StringBuilder()
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    val name = parser.name?.substringAfter(':') ?: ""
-                    when (event) {
-                        XmlPullParser.START_TAG -> {
-                            if (name == "p") {
-                                inPara = true
-                                isHeading = false
-                                buf.clear()
-                            } else if (name == "pStyle" && inPara) {
-                                val styleVal = parser.getAttributeValue(null, "w:val")
-                                    ?: parser.getAttributeValue(null, "val")
-                                    ?: ""
-                                if (styleVal.contains("Heading", ignoreCase = true) ||
-                                    styleVal.contains("Title", ignoreCase = true)
-                                ) {
-                                    isHeading = true
-                                }
-                            } else if (name == "tab" && inPara) {
-                                buf.append("  ")
-                            } else if (name == "br" && inPara) {
-                                buf.append("\n")
-                            } else if (name == "t" && inPara) {
-                                inStyle = true
-                            }
-                        }
-                        XmlPullParser.TEXT -> {
-                            if (inPara && inStyle) buf.append(parser.text)
-                        }
-                        XmlPullParser.END_TAG -> {
-                            if (name == "t") inStyle = false
-                            else if (name == "p" && inPara) {
-                                val text = buf.toString().trim()
-                                if (text.isNotEmpty()) paras.add(text to isHeading)
-                                inPara = false
-                            }
-                        }
-                    }
-                    event = parser.next()
-                }
-            }
-        }
-        val plain = paras.joinToString("\n\n") { it.first }
+    private fun parseDocx(file: File, displayName: String, workDir: File): ParsedFilePreview {
+        val rendered = DocxCanvasRenderer.renderDocument(file, workDir)
+        val words = rendered.plainText.split(Regex("\\s+")).count { it.isNotBlank() }
         return ParsedFilePreview(
             kind = FileFormatKind.DOCX,
             fileName = displayName,
             cachedPath = file.absolutePath,
-            summary = "${paras.size} paragraph(s) · ${plain.split(Regex("\\s+")).count { it.isNotBlank() }} words",
-            plainText = plain,
-            paragraphs = paras
+            summary = "${rendered.pagePaths.size} page(s) · $words words",
+            plainText = rendered.plainText,
+            paragraphs = rendered.paragraphs,
+            renderedPagePaths = rendered.pagePaths
         )
     }
 
     // ---------------------------------------------------------------------
-    // Excel (.xlsx) OOXML reader (multi-sheet!)
+    // Excel (.xlsx) OOXML reader (multi-sheet + TRUE styles/widths/merges!)
     // ---------------------------------------------------------------------
     private fun parseXlsx(file: File, displayName: String): ParsedFilePreview {
         val sheets = mutableListOf<ParsedSheet>()
         ZipFile(file).use { zip ->
             val sharedStrings = readSharedStrings(zip)
+            val cellXfs = XlsxStyleParser.loadCellXfs(zip)
             val wbRels = readRelsMap(zip, "xl/_rels/workbook.xml.rels", "xl/")
             val sheetDefs = readWorkbookSheetDefs(zip, wbRels)
             val sheetEntries = if (sheetDefs.isNotEmpty()) {
@@ -454,27 +410,54 @@ object UniversalFileEngine {
             }
 
             sheetEntries.forEach { (sName, entry) ->
-                val rows = mutableListOf<List<String>>()
+                val rawRowsByIdx = sortedMapOf<Int, MutableList<Triple<Int, String, Int?>>>()
+                val colWidthMap = mutableMapOf<Int, Float>()
+                val mergedRanges = mutableListOf<MergedCellRange>()
+
                 zip.getInputStream(entry).use { ins ->
                     val parser = newXmlParser(ins)
                     var inCell = false
                     var cellType = ""
                     var cellRef = ""
+                    var cellStyleIdx: Int? = null
+                    var curRowIdx = 0
+                    var nextAutoRow = 0
                     var fallbackCol = 0
                     var inVal = false
                     val valBuf = StringBuilder()
-                    var currentRow = mutableListOf<Pair<Int, String>>()
+                    var currentRow = mutableListOf<Triple<Int, String, Int?>>()
                     var event = parser.eventType
                     while (event != XmlPullParser.END_DOCUMENT) {
                         val name = parser.name?.substringAfter(':') ?: ""
                         when (event) {
                             XmlPullParser.START_TAG -> {
                                 when (name) {
-                                    "row" -> { currentRow = mutableListOf(); fallbackCol = 0 }
+                                    "col" -> {
+                                        val cMin = (OoxmlTheme.attr(parser, "min")?.toIntOrNull() ?: 1) - 1
+                                        val cMax = (OoxmlTheme.attr(parser, "max")?.toIntOrNull() ?: cMin + 1) - 1
+                                        val w = OoxmlTheme.attr(parser, "width")?.toFloatOrNull()
+                                        if (w != null && w > 0f) {
+                                            for (ci in cMin.coerceAtLeast(0)..cMax.coerceAtMost(24)) {
+                                                colWidthMap[ci] = w.coerceIn(5f, 45f)
+                                            }
+                                        }
+                                    }
+                                    "mergeCell" -> {
+                                        OoxmlTheme.attr(parser, "ref")?.let { ref ->
+                                            XlsxStyleParser.parseMergeRef(ref)?.let { mergedRanges.add(it) }
+                                        }
+                                    }
+                                    "row" -> {
+                                        currentRow = mutableListOf()
+                                        fallbackCol = 0
+                                        curRowIdx = (OoxmlTheme.attr(parser, "r")?.toIntOrNull()?.minus(1)) ?: nextAutoRow
+                                        nextAutoRow = curRowIdx + 1
+                                    }
                                     "c" -> {
                                         inCell = true
-                                        cellType = parser.getAttributeValue(null, "t") ?: ""
-                                        cellRef = parser.getAttributeValue(null, "r") ?: ""
+                                        cellType = OoxmlTheme.attr(parser, "t") ?: ""
+                                        cellRef = OoxmlTheme.attr(parser, "r") ?: ""
+                                        cellStyleIdx = OoxmlTheme.attr(parser, "s")?.toIntOrNull()
                                         valBuf.clear()
                                     }
                                     "v", "t" -> if (inCell) inVal = true
@@ -493,15 +476,12 @@ object UniversalFileEngine {
                                         }
                                         val colIdx = if (cellRef.isNotBlank()) colLettersToIndex(cellRef) else fallbackCol
                                         fallbackCol = colIdx + 1
-                                        currentRow.add(colIdx to resolved)
+                                        currentRow.add(Triple(colIdx, resolved, cellStyleIdx))
                                         inCell = false
                                     }
                                     "row" -> {
-                                        if (currentRow.isNotEmpty()) {
-                                            val maxCol = currentRow.maxOf { it.first }.coerceAtMost(24)
-                                            val arr = MutableList(maxCol + 1) { "" }
-                                            currentRow.forEach { (ci, v) -> if (ci in arr.indices) arr[ci] = v }
-                                            if (arr.any { it.isNotBlank() }) rows.add(arr)
+                                        if (currentRow.any { it.second.isNotBlank() || (it.third != null && cellXfs.getOrNull(it.third!!)?.bgColor != null) }) {
+                                            rawRowsByIdx[curRowIdx] = currentRow
                                         }
                                     }
                                 }
@@ -510,7 +490,33 @@ object UniversalFileEngine {
                         event = parser.next()
                     }
                 }
-                sheets.add(ParsedSheet(sName, rows))
+
+                // Compact rows while keeping style & merged-range indices exact!
+                val maxCol = rawRowsByIdx.values.flatMap { it.map { t -> t.first } }.maxOrNull()?.coerceAtMost(24) ?: 0
+                val rows = mutableListOf<List<String>>()
+                val styleMap = mutableMapOf<Pair<Int, Int>, CellStyleInfo>()
+                val rowRemap = mutableMapOf<Int, Int>()
+
+                rawRowsByIdx.entries.take(600).forEachIndexed { compactR, (origR, cells) ->
+                    rowRemap[origR] = compactR
+                    val arr = MutableList(maxCol + 1) { "" }
+                    cells.forEach { (ci, v, sIdx) ->
+                        if (ci in arr.indices) {
+                            arr[ci] = v
+                            sIdx?.let { cellXfs.getOrNull(it) }?.let { st ->
+                                styleMap[compactR to ci] = st
+                            }
+                        }
+                    }
+                    rows.add(arr)
+                }
+                val remappedMerges = mergedRanges.mapNotNull { mr ->
+                    val nr1 = rowRemap[mr.r1] ?: return@mapNotNull null
+                    val nr2 = rowRemap[mr.r2] ?: nr1
+                    MergedCellRange(nr1, mr.c1, nr2, mr.c2)
+                }
+                val colWidths = List(maxCol + 1) { c -> colWidthMap[c] ?: 13f }
+                sheets.add(ParsedSheet(sName, rows, styleMap, colWidths, remappedMerges))
             }
         }
         val totalRows = sheets.sumOf { it.rows.size }
@@ -683,109 +689,31 @@ object UniversalFileEngine {
     }
 
     // ---------------------------------------------------------------------
-    // PowerPoint (.pptx) OOXML reader — TRUE per-slide _rels image mapping!
+    // PowerPoint (.pptx) — TRUE coordinate DrawingML canvas renderer!
     // ---------------------------------------------------------------------
     private fun parsePptx(file: File, displayName: String, workDir: File): ParsedFilePreview {
-        val slides = mutableListOf<ParsedSlide>()
-        val extractedCache = mutableMapOf<String, String>()
-        val stamp = System.currentTimeMillis()
-
-        ZipFile(file).use { zip ->
-            val slideEntries = zip.entries().asSequence()
-                .filter { it.name.matches(Regex("ppt/slides/slide\\d+\\.xml")) }
-                .sortedBy {
-                    it.name.filter(Char::isDigit).toIntOrNull() ?: 0
-                }
-                .toList()
-
-            slideEntries.forEachIndexed { idx, entry ->
-                val slideNumStr = entry.name.substringAfterLast('/').removePrefix("slide").removeSuffix(".xml")
-                val relsPath = "ppt/slides/_rels/slide$slideNumStr.xml.rels"
-                val relsMap = readSlideImageRels(zip, relsPath)
-
-                val lines = mutableListOf<String>()
-                val referencedTargets = linkedSetOf<String>()
-                zip.getInputStream(entry).use { ins ->
-                    val parser = newXmlParser(ins)
-                    var inP = false
-                    var inT = false
-                    var bgDepth = 0 // Skip slide background blurs/wallpapers inside <p:bg>
-                    val buf = StringBuilder()
-                    var event = parser.eventType
-                    while (event != XmlPullParser.END_DOCUMENT) {
-                        val name = parser.name?.substringAfter(':') ?: ""
-                        when (event) {
-                            XmlPullParser.START_TAG -> {
-                                when (name) {
-                                    "bg" -> bgDepth++
-                                    "p" -> { inP = true; buf.clear() }
-                                    "t" -> if (inP) inT = true
-                                    "br" -> if (inP) buf.append(" ")
-                                    "blip" -> if (bgDepth == 0) {
-                                        for (ai in 0 until parser.attributeCount) {
-                                            val aName = parser.getAttributeName(ai).substringAfter(':').lowercase()
-                                            if (aName == "embed" || aName == "link") {
-                                                val rId = parser.getAttributeValue(ai)
-                                                val target = relsMap[rId]
-                                                if (target != null) referencedTargets.add(target)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            XmlPullParser.TEXT -> if (inP && inT) buf.append(parser.text)
-                            XmlPullParser.END_TAG -> {
-                                when (name) {
-                                    "bg" -> bgDepth = (bgDepth - 1).coerceAtLeast(0)
-                                    "t" -> inT = false
-                                    "p" -> if (inP) {
-                                        val t = buf.toString().replace(Regex("\\s+"), " ").trim()
-                                        if (t.isNotEmpty()) lines.add(t)
-                                        inP = false
-                                    }
-                                }
-                            }
-                        }
-                        event = parser.next()
-                    }
-                }
-
-                // Extract ONLY images actually referenced on this exact slide!
-                val slideImages = referencedTargets.mapNotNull { zipTarget ->
-                    val low = zipTarget.lowercase()
-                    if (!(low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp"))) {
-                        return@mapNotNull null
-                    }
-                    extractedCache[zipTarget]?.takeIf { File(it).exists() }?.let { return@mapNotNull it }
-                    val mEntry = zip.getEntry(zipTarget) ?: return@mapNotNull null
-                    runCatching {
-                        val outF = File(workDir, "ppt_${stamp}_${mEntry.name.substringAfterLast('/')}")
-                        zip.getInputStream(mEntry).use { i -> FileOutputStream(outF).use { o -> i.copyTo(o) } }
-                        extractedCache[zipTarget] = outF.absolutePath
-                        outF.absolutePath
-                    }.getOrNull()
-                }
-
-                val title = lines.firstOrNull() ?: "Slide ${idx + 1}"
-                val bullets = if (lines.size > 1) lines.drop(1) else emptyList()
-                slides.add(ParsedSlide(idx + 1, title, bullets, slideImages))
-            }
+        val rendered = PptxCanvasRenderer.renderPresentation(file, workDir, outWidthPx = 1600)
+        val slides = rendered.map { rs ->
+            ParsedSlide(
+                index = rs.index,
+                title = rs.title,
+                bullets = rs.plainText.lines().drop(1).filter { it.isNotBlank() },
+                embeddedImagePaths = listOf(rs.imagePath)
+            )
         }
-        val plain = slides.joinToString("\n\n") { s ->
-            "--- Slide ${s.index}: ${s.title} ---\n" + s.bullets.joinToString("\n") { "• $it" }
+        val plain = rendered.joinToString("\n\n") { rs ->
+            "--- Slide ${rs.index}: ${rs.title} ---\n${rs.plainText}"
         }
         return ParsedFilePreview(
             kind = FileFormatKind.PPTX,
             fileName = displayName,
             cachedPath = file.absolutePath,
-            summary = "${slides.size} slide(s)",
+            summary = "${rendered.size} slide(s) · True Layout",
             plainText = plain,
-            slides = slides
+            slides = slides,
+            renderedPagePaths = rendered.map { it.imagePath }
         )
     }
-
-    private fun readSlideImageRels(zip: ZipFile, relsEntryPath: String): Map<String, String> =
-        readRelsMap(zip, relsEntryPath, "ppt/slides/")
 
     // ---------------------------------------------------------------------
     // Plain Text / Markdown reader
@@ -871,57 +799,62 @@ object UniversalFileEngine {
         if (sheet.rows.isEmpty()) return emptyList()
         val w = 2339 // Landscape A4 crisp!
         val h = 1654
-        val margin = 80f
-        val cols = sheet.rows.maxOf { it.size }.coerceIn(1, 12)
+        val margin = 72f
+        val cols = sheet.rows.maxOf { it.size }.coerceIn(1, 14)
+        val weights = if (sheet.colWidths.size >= cols) sheet.colWidths.take(cols)
+        else List(cols) { 13f }
+        val wSum = weights.sum().takeIf { it > 0f } ?: (cols * 13f)
         val tableW = w - margin * 2
-        val colW = tableW / cols
+        val colPx = weights.map { (it / wSum) * tableW }
         val rowH = 54f
         val rowsPerPage = ((h - margin * 2 - 90f) / rowH).toInt().coerceAtLeast(1)
 
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#083344"); textSize = 38f; isFakeBoldText = true
+            color = Color.parseColor("#083344"); textSize = 36f; isFakeBoldText = true
         }
-        val headerBg = Paint().apply { color = Color.parseColor("#00899D") }
-        val zebraBg = Paint().apply { color = Color.parseColor("#F0FAFC") }
-        val linePaint = Paint().apply { color = Color.parseColor("#CBD5E1"); strokeWidth = 1.8f }
-        val headerText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textSize = 23f; isFakeBoldText = true
-        }
+        val linePaint = Paint().apply { color = Color.parseColor("#CBD5E1"); strokeWidth = 1.6f }
         val cellText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#1E293B"); textSize = 21f
         }
-
-        val headerRow = sheet.rows.first()
-        val dataRows = if (sheet.rows.size > 1) sheet.rows.drop(1) else emptyList()
-        val chunks = if (dataRows.isEmpty()) listOf(emptyList()) else dataRows.chunked(rowsPerPage)
+        val hasStyles = sheet.cellStyles.isNotEmpty()
+        val chunks = sheet.rows.chunked(rowsPerPage)
 
         return chunks.mapIndexed { pageIdx, chunk ->
+            val rowOffset = pageIdx * rowsPerPage
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp).also { it.drawColor(Color.WHITE) }
-            canvas.drawText("${sheet.name}  (Page ${pageIdx + 1}/${chunks.size})", margin, margin + 30f, titlePaint)
-            var y = margin + 65f
+            canvas.drawText("${sheet.name}  (Page ${pageIdx + 1}/${chunks.size})", margin, margin + 28f, titlePaint)
+            var y = margin + 62f
 
-            // Header row
-            canvas.drawRect(margin, y, w - margin, y + rowH, headerBg)
-            for (c in 0 until cols) {
-                val txt = clipText(headerRow.getOrNull(c).orEmpty(), headerText, colW - 18f)
-                canvas.drawText(txt, margin + c * colW + 10f, y + 35f, headerText)
-                canvas.drawLine(margin + c * colW, y, margin + c * colW, y + rowH, linePaint)
-            }
-            y += rowH
-
-            // Data rows
-            chunk.forEachIndexed { rIdx, row ->
-                if (rIdx % 2 == 1) canvas.drawRect(margin, y, w - margin, y + rowH, zebraBg)
+            chunk.forEachIndexed { localR, row ->
+                val absR = rowOffset + localR
+                var x = margin
                 for (c in 0 until cols) {
-                    val txt = clipText(row.getOrNull(c).orEmpty(), cellText, colW - 18f)
-                    canvas.drawText(txt, margin + c * colW + 10f, y + 35f, cellText)
-                    canvas.drawLine(margin + c * colW, y, margin + c * colW, y + rowH, linePaint)
+                    val cw = colPx[c]
+                    val st = sheet.cellStyles[absR to c]
+                    val bg = st?.bgColor ?: when {
+                        !hasStyles && absR == 0 -> Color.parseColor("#00899D")
+                        !hasStyles && localR % 2 == 1 -> Color.parseColor("#F0FAFC")
+                        else -> Color.WHITE
+                    }
+                    canvas.drawRect(x, y, x + cw, y + rowH, Paint().apply { color = bg })
+                    val fg = st?.textColor ?: if (!hasStyles && absR == 0) Color.WHITE else Color.parseColor("#1E293B")
+                    cellText.color = fg
+                    cellText.isFakeBoldText = st?.bold ?: (!hasStyles && absR == 0)
+                    val txt = clipText(row.getOrNull(c).orEmpty(), cellText, cw - 16f)
+                    val tx = when (st?.alignH) {
+                        "center" -> x + (cw - cellText.measureText(txt)) / 2f
+                        "right" -> x + cw - cellText.measureText(txt) - 8f
+                        else -> x + 8f
+                    }
+                    canvas.drawText(txt, tx, y + 35f, cellText)
+                    canvas.drawLine(x, y, x, y + rowH, linePaint)
+                    x += cw
                 }
                 canvas.drawLine(margin, y + rowH, w - margin, y + rowH, linePaint)
                 y += rowH
             }
-            canvas.drawRect(margin, margin + 65f, w - margin, y, Paint().apply {
+            canvas.drawRect(margin, margin + 62f, w - margin, y, Paint().apply {
                 color = Color.parseColor("#94A3B8"); style = Paint.Style.STROKE; strokeWidth = 2f
             })
             bmp

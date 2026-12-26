@@ -502,9 +502,62 @@ private fun FilePreviewContent(
 
         Spacer(Modifier.height(12.dp))
 
-        // Main rich preview area
+        // Main rich preview area — TRUE WYSIWYG rendered pages first!
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (preview.kind) {
+            if (preview.renderedPagePaths.isNotEmpty()) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 18.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(preview.renderedPagePaths.size) { idx ->
+                        val path = preview.renderedPagePaths[idx]
+                        val bmp = remember(path) {
+                            File(path).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) }
+                        }
+                        GlassCard(
+                            shape = RoundedCornerShape(16.dp),
+                            strong = true,
+                            elevation = 8.dp,
+                            contentPadding = PaddingValues(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(Color.White)
+                                ) {
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = "Page ${idx + 1}",
+                                            contentScale = ContentScale.FillWidth,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(8.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xB3083344))
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(
+                                            "${idx + 1} / ${preview.renderedPagePaths.size}",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else when (preview.kind) {
                 FileFormatKind.SVG -> {
                     val bmp = remember(preview.svgPreviewPath) {
                         preview.svgPreviewPath?.takeIf { File(it).exists() }?.let {
@@ -602,6 +655,11 @@ private fun FilePreviewContent(
                             } else {
                                 val hScroll = rememberScrollState()
                                 val cols = sheet.rows.maxOf { it.size }.coerceIn(1, 24)
+                                val hasStyles = sheet.cellStyles.isNotEmpty()
+                                val colDp = List(cols) { c ->
+                                    val wChar = sheet.colWidths.getOrNull(c) ?: 14f
+                                    (wChar * 9.5f).coerceIn(72f, 260f).dp
+                                }
                                 LazyColumn(
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -609,45 +667,54 @@ private fun FilePreviewContent(
                                 ) {
                                     items(sheet.rows.size) { rIdx ->
                                         val row = sheet.rows[rIdx]
-                                        val isHeader = rIdx == 0
-                                        Row(
-                                            modifier = Modifier
-                                                .background(
-                                                    when {
-                                                        isHeader -> DayColors.CyanPrimary
-                                                        rIdx % 2 == 1 -> Color(0xFFF0FAFC)
-                                                        else -> Color.White
-                                                    }
-                                                )
-                                        ) {
+                                        val isHeader = !hasStyles && rIdx == 0
+                                        Row {
                                             // Row number gutter
                                             Box(
                                                 modifier = Modifier
                                                     .width(38.dp)
+                                                    .background(Color(0xFFF1F5F9))
                                                     .border(0.5.dp, Color(0xFFD5E5EA))
                                                     .padding(vertical = 8.dp, horizontal = 4.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    if (isHeader) "#" else "$rIdx",
+                                                    if (isHeader) "#" else "${rIdx + 1}",
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = if (isHeader) Color.White else DayColors.InkMuted
+                                                    color = DayColors.InkMuted
                                                 )
                                             }
                                             for (c in 0 until cols) {
+                                                val st = sheet.cellStyles[rIdx to c]
+                                                val cellBg = st?.bgColor?.let { Color(it) } ?: when {
+                                                    isHeader -> DayColors.CyanPrimary
+                                                    !hasStyles && rIdx % 2 == 1 -> Color(0xFFF0FAFC)
+                                                    else -> Color.White
+                                                }
+                                                val cellFg = st?.textColor?.let { Color(it) } ?: when {
+                                                    isHeader -> Color.White
+                                                    else -> DayColors.DeepTeal
+                                                }
+                                                val boxAlign = when (st?.alignH) {
+                                                    "center" -> Alignment.Center
+                                                    "right" -> Alignment.CenterEnd
+                                                    else -> Alignment.CenterStart
+                                                }
                                                 Box(
+                                                    contentAlignment = boxAlign,
                                                     modifier = Modifier
-                                                        .width(122.dp)
+                                                        .width(colDp[c])
+                                                        .background(cellBg)
                                                         .border(0.5.dp, Color(0xFFD5E5EA))
                                                         .padding(horizontal = 8.dp, vertical = 8.dp)
                                                 ) {
                                                     Text(
                                                         row.getOrNull(c).orEmpty(),
-                                                        fontSize = 12.sp,
-                                                        fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
-                                                        color = if (isHeader) Color.White else DayColors.DeepTeal,
-                                                        maxLines = 2,
+                                                        fontSize = (st?.sizeSp ?: 12f).sp,
+                                                        fontWeight = if (st?.bold == true || isHeader) FontWeight.Bold else FontWeight.Normal,
+                                                        color = cellFg,
+                                                        maxLines = 3,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
