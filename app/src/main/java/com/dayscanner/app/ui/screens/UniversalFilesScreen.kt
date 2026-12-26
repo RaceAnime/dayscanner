@@ -99,6 +99,7 @@ private val ALL_SUPPORTED_MIMES = arrayOf(
 @Composable
 fun UniversalFilesScreen(
     preview: ParsedFilePreview?,
+    errorMessage: String? = null,
     onBack: () -> Unit,
     onOpenUri: (Uri) -> Unit,
     onImportPdf: (Uri) -> Unit,
@@ -179,6 +180,7 @@ fun UniversalFilesScreen(
         ) { active ->
             if (active == null) {
                 FileHubPickerView(
+                    errorMessage = errorMessage,
                     onOpenAny = { openAnyLauncher.launch(ALL_SUPPORTED_MIMES) },
                     onPickWord = {
                         openAnyLauncher.launch(
@@ -234,6 +236,7 @@ fun UniversalFilesScreen(
 
 @Composable
 private fun FileHubPickerView(
+    errorMessage: String? = null,
     onOpenAny: () -> Unit,
     onPickWord: () -> Unit,
     onPickExcel: () -> Unit,
@@ -248,6 +251,29 @@ private fun FileHubPickerView(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Error feedback banner when a file could not be parsed
+        if (!errorMessage.isNullOrBlank()) {
+            GlassCard(
+                shape = RoundedCornerShape(18.dp),
+                strong = true,
+                elevation = 4.dp,
+                contentPadding = PaddingValues(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FormatBadge("INFO", Color(0xFFDC2626))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        errorMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFF991B1B),
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
         // Hero banner
         GlassCard(
             shape = RoundedCornerShape(26.dp),
@@ -306,7 +332,7 @@ private fun FileHubPickerView(
             FormatHubTile(
                 icon = Icons.Rounded.Description,
                 title = "Word Doc",
-                ext = "DOC · DOCX",
+                ext = "DOC · DOCX · RTF",
                 subtitle = "Read, paginate to A4 PDF & import",
                 accent = Color(0xFF2563EB),
                 modifier = Modifier.weight(1f),
@@ -326,7 +352,7 @@ private fun FileHubPickerView(
             FormatHubTile(
                 icon = Icons.Rounded.Slideshow,
                 title = "PowerPoint",
-                ext = "PPTX",
+                ext = "PPT · PPTX",
                 subtitle = "16:9 slides, images & text extract",
                 accent = Color(0xFFEA580C),
                 modifier = Modifier.weight(1f),
@@ -634,7 +660,7 @@ private fun FilePreviewContent(
                     }
                 }
 
-                FileFormatKind.PPTX -> {
+                FileFormatKind.PPTX, FileFormatKind.PPT -> {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(bottom = 18.dp),

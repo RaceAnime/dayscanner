@@ -77,7 +77,8 @@ data class MainUiState(
     val busyMessage: String = "",
     val ocrResult: String = "",
     val storageBytes: Long = 0L,
-    val filePreview: ParsedFilePreview? = null
+    val filePreview: ParsedFilePreview? = null,
+    val fileError: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -1512,21 +1513,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Universal File Hub (Word .docx, Excel .xlsx, CSV, PPTX, SVG, Text/MD)
     // ---------------------------------------------------------------------
     fun clearFilePreview() {
-        _state.update { it.copy(filePreview = null) }
+        _state.update { it.copy(filePreview = null, fileError = null) }
     }
 
     fun openUniversalFile(uri: Uri) {
         val ctx = appContext()
         val displayName = UniversalFileEngine.queryDisplayName(ctx, uri)
         val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
+        val ext = displayName.substringAfterLast('.', "").lowercase()
         val initialKind = UniversalFileEngine.detectFormat(displayName, mime)
 
         if (initialKind == FileFormatKind.PDF) {
             importPdfAsDocument(uri)
             return
         }
+        // Regular raster image picked in File Hub -> import directly as a scan page!
+        if ((mime.orEmpty().startsWith("image/") && mime != "image/svg+xml") ||
+            ext in listOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
+        ) {
+            importImageUris(listOf(uri))
+            return
+        }
 
-        navigate(AppRoute.FileHub)
+        _state.update { it.copy(route = AppRoute.FileHub, fileError = null) }
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, busyMessage = "Reading $displayName…") }
             val res = withContext(Dispatchers.IO) {
@@ -1534,7 +1543,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val cached = UniversalFileEngine.copyUriToCache(ctx, uri, repo.cameraCacheDir, displayName)
                     val kind = UniversalFileEngine.detectFormatFromFile(cached, initialKind)
                     if (kind == FileFormatKind.PDF) return@runCatching null to cached
-                    if (kind == FileFormatKind.UNKNOWN) error("Unsupported format: $displayName")
+                    if (kind == FileFormatKind.UNKNOWN) {
+                        error("Unsupported or unrecognized file ($displayName · ${mime ?: "unknown type"})")
+                    }
                     UniversalFileEngine.parseFile(cached, displayName, kind, repo.cameraCacheDir) to cached
                 }
             }
@@ -1543,10 +1554,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (preview == null) {
                     importPdfAsDocument(uri)
                 } else {
-                    _state.update { it.copy(filePreview = preview) }
+                    _state.update { it.copy(filePreview = preview, fileError = null) }
                 }
             }.onFailure { err ->
-                toast(err.localizedMessage ?: "Could not open file")
+                val msg = err.localizedMessage ?: "Could not open $displayName"
+                _state.update { it.copy(filePreview = null, fileError = msg) }
+                toast(msg)
             }
         }
     }
@@ -1558,7 +1571,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preview.fileName.substringBeforeLast('.')
         )
         FileFormatKind.XLSX, FileFormatKind.XLS, FileFormatKind.CSV -> preview.sheets.flatMap { UniversalFileEngine.renderSheetToPages(it) }
-        FileFormatKind.PPTX -> UniversalFileEngine.renderSlidesToPages(preview.slides)
+        FileFormatKind.PPTX, FileFormatKind.PPT -> UniversalFileEngine.renderSlidesToPages(preview.slides)
         else -> emptyList()
     }
 

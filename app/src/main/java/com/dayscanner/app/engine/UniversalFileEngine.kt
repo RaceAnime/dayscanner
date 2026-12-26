@@ -32,6 +32,7 @@ enum class FileFormatKind(val label: String, val ext: String, val accentHex: Str
     XLS("Excel .xls", "xls", "#059669"),
     CSV("CSV Table", "csv", "#10B981"),
     PPTX("PowerPoint", "pptx", "#EA580C"),
+    PPT("PowerPoint .ppt", "ppt", "#EA580C"),
     TEXT("Text / MD", "txt", "#4F46E5"),
     PDF("PDF", "pdf", "#DC2626"),
     UNKNOWN("File", "bin", "#64748B")
@@ -89,20 +90,25 @@ object UniversalFileEngine {
         val mime = mimeType.orEmpty().lowercase()
         return when {
             ext == "svg" || mime.contains("svg") -> FileFormatKind.SVG
-            ext == "docx" || mime.contains("wordprocessingml") -> FileFormatKind.DOCX
-            ext == "doc" || mime == "application/msword" -> FileFormatKind.DOC
-            ext == "xlsx" || mime.contains("spreadsheetml") -> FileFormatKind.XLSX
-            ext == "xls" || mime.contains("ms-excel") || mime.contains("vnd.ms-excel") -> FileFormatKind.XLS
-            ext == "csv" || ext == "tsv" || mime.contains("csv") || mime.contains("tab-separated") -> FileFormatKind.CSV
-            ext == "pptx" || mime.contains("presentationml") -> FileFormatKind.PPTX
-            ext in listOf("txt", "md", "log", "json", "xml") || mime.startsWith("text/") -> FileFormatKind.TEXT
+            ext in listOf("docx", "docm") || mime.contains("wordprocessingml") -> FileFormatKind.DOCX
+            ext in listOf("doc", "rtf", "odt") || mime == "application/msword" || mime.contains("rtf") || mime.contains("opendocument.text") -> FileFormatKind.DOC
+            ext in listOf("xlsx", "xlsm") || mime.contains("spreadsheetml") -> FileFormatKind.XLSX
+            ext in listOf("xls", "ods") || mime.contains("ms-excel") || mime.contains("vnd.ms-excel") || mime.contains("opendocument.spreadsheet") -> FileFormatKind.XLS
+            ext in listOf("csv", "tsv") || mime.contains("csv") || mime.contains("tab-separated") -> FileFormatKind.CSV
+            ext in listOf("pptx", "pptm", "ppsx") || mime.contains("presentationml") -> FileFormatKind.PPTX
+            ext in listOf("ppt", "pps", "odp") || mime.contains("ms-powerpoint") || mime.contains("opendocument.presentation") -> FileFormatKind.PPT
+            ext in listOf(
+                "txt", "md", "log", "json", "xml", "html", "htm",
+                "yaml", "yml", "ini", "conf", "kt", "java", "py", "js", "ts", "c", "cpp", "sql"
+            ) || mime.startsWith("text/") || mime == "application/json" -> FileFormatKind.TEXT
             ext == "pdf" || mime.contains("pdf") -> FileFormatKind.PDF
             else -> FileFormatKind.UNKNOWN
         }
     }
 
     /**
-     * Sniffs magic bytes when Android provides a generic MIME/name (e.g. from Telegram / Drive).
+     * Sniffs magic bytes & container structure when Android gives a generic MIME or
+     * extension-less content:// URI (common from Telegram, WhatsApp, Drive, etc.).
      */
     fun detectFormatFromFile(file: File, initial: FileFormatKind): FileFormatKind {
         if (initial != FileFormatKind.UNKNOWN) return initial
@@ -112,18 +118,36 @@ object UniversalFileEngine {
             if (n >= 4 && head[0] == '%'.code.toByte() && head[1] == 'P'.code.toByte() &&
                 head[2] == 'D'.code.toByte() && head[3] == 'F'.code.toByte()
             ) return FileFormatKind.PDF
+
+            if (LegacyOfficeParser.isOle2(head)) {
+                val oleKind = LegacyOfficeParser.sniffOleFormat(file)
+                if (oleKind != FileFormatKind.UNKNOWN) return oleKind
+            }
+
             if (n >= 4 && LegacyOfficeParser.isZip(head)) {
                 ZipFile(file).use { z ->
                     if (z.getEntry("word/document.xml") != null) return FileFormatKind.DOCX
                     if (z.getEntry("xl/workbook.xml") != null) return FileFormatKind.XLSX
                     if (z.getEntry("ppt/presentation.xml") != null) return FileFormatKind.PPTX
+                    if (z.getEntry("content.xml") != null) {
+                        val mt = z.getEntry("mimetype")?.let { e ->
+                            z.getInputStream(e).bufferedReader().use { it.readText().lowercase() }
+                        }.orEmpty()
+                        return when {
+                            mt.contains("spreadsheet") -> FileFormatKind.XLS
+                            mt.contains("presentation") -> FileFormatKind.PPT
+                            else -> FileFormatKind.DOC
+                        }
+                    }
                 }
             }
+
             val text = String(head, 0, n, Charsets.UTF_8).lowercase()
             when {
                 text.contains("<svg") -> FileFormatKind.SVG
-                text.contains("<table") || text.contains("<workbook") -> FileFormatKind.XLS
+                text.contains("<table") || text.contains("<workbook") || text.contains("<worksheet") -> FileFormatKind.XLS
                 text.startsWith("{\\rtf") -> FileFormatKind.DOC
+                n > 0 && head.take(n).count { it in 9..13 || (it.toInt() and 0xFF) in 32..126 } > n * 0.90 -> FileFormatKind.TEXT
                 else -> FileFormatKind.UNKNOWN
             }
         }.getOrDefault(initial)
@@ -141,6 +165,10 @@ object UniversalFileEngine {
 
     fun parseFile(file: File, displayName: String, kind: FileFormatKind, workDir: File): ParsedFilePreview {
         workDir.mkdirs()
+        // Check if ZIP is actually OpenDocument (.odt / .ods / .odp)
+        if (isOpenDocument(file)) {
+            return parseOpenDocument(file, displayName, kind)
+        }
         return when (kind) {
             FileFormatKind.SVG -> parseSvg(file, displayName, workDir)
             FileFormatKind.DOCX -> parseDocx(file, displayName)
@@ -149,8 +177,144 @@ object UniversalFileEngine {
             FileFormatKind.XLS -> LegacyOfficeParser.parseXls(file, displayName)
             FileFormatKind.CSV -> parseCsv(file, displayName)
             FileFormatKind.PPTX -> parsePptx(file, displayName, workDir)
+            FileFormatKind.PPT -> LegacyOfficeParser.parsePpt(file, displayName, workDir)
             FileFormatKind.TEXT -> parseText(file, displayName)
             else -> error("Unsupported file format: $displayName")
+        }
+    }
+
+    private fun isOpenDocument(file: File): Boolean = runCatching {
+        val head = ByteArray(4)
+        if (file.inputStream().use { it.read(head) } < 4 || !LegacyOfficeParser.isZip(head)) return false
+        ZipFile(file).use { it.getEntry("content.xml") != null && it.getEntry("mimetype") != null }
+    }.getOrDefault(false)
+
+    private fun parseOpenDocument(file: File, displayName: String, kindHint: FileFormatKind): ParsedFilePreview {
+        ZipFile(file).use { zip ->
+            val mt = zip.getEntry("mimetype")?.let { e ->
+                zip.getInputStream(e).bufferedReader().use { it.readText().lowercase() }
+            }.orEmpty()
+            val xmlEntry = zip.getEntry("content.xml") ?: error("Invalid OpenDocument file")
+            val isSheet = mt.contains("spreadsheet") || kindHint == FileFormatKind.XLS || kindHint == FileFormatKind.XLSX
+            val isPres = mt.contains("presentation") || kindHint == FileFormatKind.PPT || kindHint == FileFormatKind.PPTX
+
+            if (isSheet) {
+                val sheets = mutableListOf<ParsedSheet>()
+                zip.getInputStream(xmlEntry).use { ins ->
+                    val parser = newXmlParser(ins)
+                    var curRows = mutableListOf<List<String>>()
+                    var curSheetName = "Sheet 1"
+                    var curRow = mutableListOf<String>()
+                    val buf = StringBuilder()
+                    var inP = false
+                    var event = parser.eventType
+                    while (event != XmlPullParser.END_DOCUMENT) {
+                        val name = parser.name?.substringAfter(':') ?: ""
+                        when (event) {
+                            XmlPullParser.START_TAG -> when (name) {
+                                "table" -> {
+                                    curRows = mutableListOf()
+                                    curSheetName = parser.getAttributeValue(null, "table:name")
+                                        ?: parser.getAttributeValue(null, "name") ?: "Sheet ${sheets.size + 1}"
+                                }
+                                "table-row" -> curRow = mutableListOf()
+                                "p" -> { inP = true; buf.clear() }
+                            }
+                            XmlPullParser.TEXT -> if (inP) buf.append(parser.text)
+                            XmlPullParser.END_TAG -> when (name) {
+                                "p" -> { inP = false; curRow.add(buf.toString().trim()) }
+                                "table-row" -> if (curRow.any { it.isNotBlank() }) curRows.add(curRow)
+                                "table" -> sheets.add(ParsedSheet(curSheetName, curRows))
+                            }
+                        }
+                        event = parser.next()
+                    }
+                }
+                val totalRows = sheets.sumOf { it.rows.size }
+                return ParsedFilePreview(
+                    kind = FileFormatKind.XLS,
+                    fileName = displayName,
+                    cachedPath = file.absolutePath,
+                    summary = "${sheets.size} sheet(s) · $totalRows row(s)",
+                    plainText = sheets.joinToString("\n\n") { s -> "=== ${s.name} ===\n" + s.rows.joinToString("\n") { it.joinToString(", ") } },
+                    sheets = sheets
+                )
+            }
+
+            if (isPres) {
+                val slides = mutableListOf<ParsedSlide>()
+                zip.getInputStream(xmlEntry).use { ins ->
+                    val parser = newXmlParser(ins)
+                    var inPage = false
+                    var inP = false
+                    var curLines = mutableListOf<String>()
+                    val buf = StringBuilder()
+                    var event = parser.eventType
+                    while (event != XmlPullParser.END_DOCUMENT) {
+                        val name = parser.name?.substringAfter(':') ?: ""
+                        when (event) {
+                            XmlPullParser.START_TAG -> when (name) {
+                                "page" -> { inPage = true; curLines = mutableListOf() }
+                                "p" -> if (inPage) { inP = true; buf.clear() }
+                            }
+                            XmlPullParser.TEXT -> if (inP) buf.append(parser.text)
+                            XmlPullParser.END_TAG -> when (name) {
+                                "p" -> if (inP) {
+                                    inP = false
+                                    buf.toString().trim().takeIf { it.isNotEmpty() }?.let { curLines.add(it) }
+                                }
+                                "page" -> {
+                                    inPage = false
+                                    val t = curLines.firstOrNull() ?: "Slide ${slides.size + 1}"
+                                    slides.add(ParsedSlide(slides.size + 1, t, curLines.drop(1)))
+                                }
+                            }
+                        }
+                        event = parser.next()
+                    }
+                }
+                return ParsedFilePreview(
+                    kind = FileFormatKind.PPT,
+                    fileName = displayName,
+                    cachedPath = file.absolutePath,
+                    summary = "${slides.size} slide(s)",
+                    plainText = slides.joinToString("\n\n") { s -> "--- Slide ${s.index}: ${s.title} ---\n" + s.bullets.joinToString("\n") { "• $it" } },
+                    slides = slides
+                )
+            }
+
+            // ODT document
+            val paras = mutableListOf<Pair<String, Boolean>>()
+            zip.getInputStream(xmlEntry).use { ins ->
+                val parser = newXmlParser(ins)
+                var inText = false
+                var isH = false
+                val buf = StringBuilder()
+                var event = parser.eventType
+                while (event != XmlPullParser.END_DOCUMENT) {
+                    val name = parser.name?.substringAfter(':') ?: ""
+                    when (event) {
+                        XmlPullParser.START_TAG -> if (name == "p" || name == "h") {
+                            inText = true; isH = name == "h"; buf.clear()
+                        }
+                        XmlPullParser.TEXT -> if (inText) buf.append(parser.text)
+                        XmlPullParser.END_TAG -> if ((name == "p" || name == "h") && inText) {
+                            inText = false
+                            buf.toString().trim().takeIf { it.isNotEmpty() }?.let { paras.add(it to isH) }
+                        }
+                    }
+                    event = parser.next()
+                }
+            }
+            val plain = paras.joinToString("\n\n") { it.first }
+            return ParsedFilePreview(
+                kind = FileFormatKind.DOC,
+                fileName = displayName,
+                cachedPath = file.absolutePath,
+                summary = "${paras.size} paragraph(s)",
+                plainText = plain,
+                paragraphs = paras
+            )
         }
     }
 
@@ -274,19 +438,29 @@ object UniversalFileEngine {
         val sheets = mutableListOf<ParsedSheet>()
         ZipFile(file).use { zip ->
             val sharedStrings = readSharedStrings(zip)
-            val sheetEntries = zip.entries().asSequence()
-                .filter { it.name.matches(Regex("xl/worksheets/sheet\\d+\\.xml")) }
-                .sortedBy { it.name.filter(Char::isDigit).toIntOrNull() ?: 0 }
-                .toList()
-            val sheetNames = readWorkbookSheetNames(zip)
+            val wbRels = readRelsMap(zip, "xl/_rels/workbook.xml.rels", "xl/")
+            val sheetDefs = readWorkbookSheetDefs(zip, wbRels)
+            val sheetEntries = if (sheetDefs.isNotEmpty()) {
+                sheetDefs.mapNotNull { (sName, path) ->
+                    zip.getEntry(path)?.let { sName to it }
+                }
+            } else {
+                val names = readWorkbookSheetNames(zip)
+                zip.entries().asSequence()
+                    .filter { it.name.lowercase().matches(Regex("xl/worksheets/sheet\\d+\\.xml")) }
+                    .sortedBy { it.name.filter(Char::isDigit).toIntOrNull() ?: 0 }
+                    .mapIndexed { idx, e -> (names.getOrNull(idx) ?: "Sheet ${idx + 1}") to e }
+                    .toList()
+            }
 
-            sheetEntries.forEachIndexed { idx, entry ->
+            sheetEntries.forEach { (sName, entry) ->
                 val rows = mutableListOf<List<String>>()
                 zip.getInputStream(entry).use { ins ->
                     val parser = newXmlParser(ins)
                     var inCell = false
                     var cellType = ""
                     var cellRef = ""
+                    var fallbackCol = 0
                     var inVal = false
                     val valBuf = StringBuilder()
                     var currentRow = mutableListOf<Pair<Int, String>>()
@@ -296,7 +470,7 @@ object UniversalFileEngine {
                         when (event) {
                             XmlPullParser.START_TAG -> {
                                 when (name) {
-                                    "row" -> currentRow = mutableListOf()
+                                    "row" -> { currentRow = mutableListOf(); fallbackCol = 0 }
                                     "c" -> {
                                         inCell = true
                                         cellType = parser.getAttributeValue(null, "t") ?: ""
@@ -312,10 +486,13 @@ object UniversalFileEngine {
                                     "v", "t" -> inVal = false
                                     "c" -> {
                                         val raw = valBuf.toString().trim()
-                                        val resolved = if (cellType == "s") {
-                                            raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: raw
-                                        } else raw
-                                        val colIdx = colLettersToIndex(cellRef)
+                                        val resolved = when (cellType) {
+                                            "s" -> raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: raw
+                                            "b" -> if (raw == "1") "TRUE" else if (raw == "0") "FALSE" else raw
+                                            else -> raw
+                                        }
+                                        val colIdx = if (cellRef.isNotBlank()) colLettersToIndex(cellRef) else fallbackCol
+                                        fallbackCol = colIdx + 1
                                         currentRow.add(colIdx to resolved)
                                         inCell = false
                                     }
@@ -333,7 +510,6 @@ object UniversalFileEngine {
                         event = parser.next()
                     }
                 }
-                val sName = sheetNames.getOrNull(idx) ?: "Sheet ${idx + 1}"
                 sheets.add(ParsedSheet(sName, rows))
             }
         }
@@ -377,6 +553,62 @@ object UniversalFileEngine {
             }
         }
         return list
+    }
+
+    private fun readWorkbookSheetDefs(zip: ZipFile, relsMap: Map<String, String>): List<Pair<String, String>> {
+        val entry = zip.getEntry("xl/workbook.xml") ?: return emptyList()
+        val defs = mutableListOf<Pair<String, String>>()
+        runCatching {
+            zip.getInputStream(entry).use { ins ->
+                val parser = newXmlParser(ins)
+                var event = parser.eventType
+                while (event != XmlPullParser.END_DOCUMENT) {
+                    if (event == XmlPullParser.START_TAG && (parser.name?.substringAfter(':') == "sheet")) {
+                        val sName = parser.getAttributeValue(null, "name") ?: "Sheet ${defs.size + 1}"
+                        val rId = parser.getAttributeValue(null, "r:id") ?: parser.getAttributeValue(null, "id")
+                        val target = rId?.let { relsMap[it] }
+                        if (target != null && target.lowercase().contains("worksheet")) {
+                            defs.add(sName to target)
+                        }
+                    }
+                    event = parser.next()
+                }
+            }
+        }
+        return defs
+    }
+
+    private fun readRelsMap(zip: ZipFile, relsEntryPath: String, baseDir: String): Map<String, String> {
+        val entry = zip.getEntry(relsEntryPath) ?: return emptyMap()
+        val map = mutableMapOf<String, String>()
+        runCatching {
+            zip.getInputStream(entry).use { ins ->
+                val parser = newXmlParser(ins)
+                var event = parser.eventType
+                while (event != XmlPullParser.END_DOCUMENT) {
+                    if (event == XmlPullParser.START_TAG && (parser.name?.substringAfter(':') == "Relationship")) {
+                        val id = parser.getAttributeValue(null, "Id")
+                        val rawTarget = parser.getAttributeValue(null, "Target").orEmpty()
+                            .replace("\\", "/")
+                            .replace("%20", " ")
+                        if (id != null && rawTarget.isNotBlank()) {
+                            val resolved = when {
+                                rawTarget.startsWith("/") -> rawTarget.removePrefix("/")
+                                rawTarget.startsWith("../") -> {
+                                    val parent = baseDir.trimEnd('/').substringBeforeLast('/', "")
+                                    val rel = rawTarget.removePrefix("../").removePrefix("./")
+                                    if (parent.isEmpty()) rel else "$parent/$rel"
+                                }
+                                else -> baseDir + rawTarget.removePrefix("./")
+                            }
+                            map[id] = resolved
+                        }
+                    }
+                    event = parser.next()
+                }
+            }
+        }
+        return map
     }
 
     private fun readWorkbookSheetNames(zip: ZipFile): List<String> {
@@ -477,6 +709,7 @@ object UniversalFileEngine {
                     val parser = newXmlParser(ins)
                     var inP = false
                     var inT = false
+                    var bgDepth = 0 // Skip slide background blurs/wallpapers inside <p:bg>
                     val buf = StringBuilder()
                     var event = parser.eventType
                     while (event != XmlPullParser.END_DOCUMENT) {
@@ -484,24 +717,32 @@ object UniversalFileEngine {
                         when (event) {
                             XmlPullParser.START_TAG -> {
                                 when (name) {
+                                    "bg" -> bgDepth++
                                     "p" -> { inP = true; buf.clear() }
                                     "t" -> if (inP) inT = true
                                     "br" -> if (inP) buf.append(" ")
-                                    "blip" -> {
-                                        val rId = parser.getAttributeValue(null, "r:embed")
-                                            ?: parser.getAttributeValue(null, "embed")
-                                        val target = rId?.let { relsMap[it] }
-                                        if (target != null) referencedTargets.add(target)
+                                    "blip" -> if (bgDepth == 0) {
+                                        for (ai in 0 until parser.attributeCount) {
+                                            val aName = parser.getAttributeName(ai).substringAfter(':').lowercase()
+                                            if (aName == "embed" || aName == "link") {
+                                                val rId = parser.getAttributeValue(ai)
+                                                val target = relsMap[rId]
+                                                if (target != null) referencedTargets.add(target)
+                                            }
+                                        }
                                     }
                                 }
                             }
                             XmlPullParser.TEXT -> if (inP && inT) buf.append(parser.text)
                             XmlPullParser.END_TAG -> {
-                                if (name == "t") inT = false
-                                else if (name == "p" && inP) {
-                                    val t = buf.toString().replace(Regex("\\s+"), " ").trim()
-                                    if (t.isNotEmpty()) lines.add(t)
-                                    inP = false
+                                when (name) {
+                                    "bg" -> bgDepth = (bgDepth - 1).coerceAtLeast(0)
+                                    "t" -> inT = false
+                                    "p" -> if (inP) {
+                                        val t = buf.toString().replace(Regex("\\s+"), " ").trim()
+                                        if (t.isNotEmpty()) lines.add(t)
+                                        inP = false
+                                    }
                                 }
                             }
                         }
@@ -543,39 +784,17 @@ object UniversalFileEngine {
         )
     }
 
-    private fun readSlideImageRels(zip: ZipFile, relsEntryPath: String): Map<String, String> {
-        val entry = zip.getEntry(relsEntryPath) ?: return emptyMap()
-        val map = mutableMapOf<String, String>()
-        runCatching {
-            zip.getInputStream(entry).use { ins ->
-                val parser = newXmlParser(ins)
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    if (event == XmlPullParser.START_TAG && (parser.name?.substringAfter(':') == "Relationship")) {
-                        val id = parser.getAttributeValue(null, "Id")
-                        val type = parser.getAttributeValue(null, "Type").orEmpty()
-                        val target = parser.getAttributeValue(null, "Target").orEmpty()
-                        if (id != null && type.contains("image", ignoreCase = true) && target.isNotBlank()) {
-                            val resolved = when {
-                                target.startsWith("/") -> target.removePrefix("/")
-                                target.startsWith("../") -> "ppt/" + target.removePrefix("../")
-                                else -> "ppt/slides/$target"
-                            }
-                            map[id] = resolved
-                        }
-                    }
-                    event = parser.next()
-                }
-            }
-        }
-        return map
-    }
+    private fun readSlideImageRels(zip: ZipFile, relsEntryPath: String): Map<String, String> =
+        readRelsMap(zip, relsEntryPath, "ppt/slides/")
 
     // ---------------------------------------------------------------------
     // Plain Text / Markdown reader
     // ---------------------------------------------------------------------
     private fun parseText(file: File, displayName: String): ParsedFilePreview {
-        val text = file.readText()
+        val raw = file.readText()
+        val text = if (displayName.endsWith(".html", true) || displayName.endsWith(".htm", true)) {
+            LegacyOfficeParser.stripHtml(raw)
+        } else raw
         val paras = text.lines()
             .map { it.trimEnd() }
             .filter { it.isNotBlank() }

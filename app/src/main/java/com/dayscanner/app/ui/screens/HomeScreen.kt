@@ -368,6 +368,7 @@ fun HomeScreen(
                         FormatBadge("DOCX", Color(0xFF2563EB))
                         FormatBadge("XLS", Color(0xFF059669))
                         FormatBadge("XLSX", Color(0xFF059669))
+                        FormatBadge("PPT", Color(0xFFEA580C))
                         FormatBadge("PPTX", Color(0xFFEA580C))
                         FormatBadge("SVG", Color(0xFF0D9488))
                         FormatBadge("CSV", Color(0xFF10B981))

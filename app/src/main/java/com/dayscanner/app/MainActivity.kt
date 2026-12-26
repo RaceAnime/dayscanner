@@ -484,6 +484,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                 is AppRoute.FileHub -> {
                     UniversalFilesScreen(
                         preview = state.filePreview,
+                        errorMessage = state.fileError,
                         onBack = { vm.navigate(AppRoute.Home) },
                         onOpenUri = vm::openUniversalFile,
                         onImportPdf = vm::importPdfAsDocument,
