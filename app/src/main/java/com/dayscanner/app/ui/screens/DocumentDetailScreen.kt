@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -107,6 +109,7 @@ import java.io.File
 @Composable
 fun DocumentDetailScreen(
     doc: ScanDocument,
+    allDocuments: List<ScanDocument> = emptyList(),
     folders: List<String>,
     onBack: () -> Unit,
     onAddPageScan: () -> Unit,
@@ -119,6 +122,7 @@ fun DocumentDetailScreen(
     onMovePage: (Int, Int) -> Unit,
     onMoveSelectedTo: (Set<String>, Int) -> Unit,
     onShiftSelected: (Set<String>, String) -> Unit,
+    onTransferPagesToDoc: (Set<String>, String?, String?, Boolean) -> Unit = { _, _, _, _ -> },
     onSplitOddEven: (Boolean, String) -> Unit,
     onBatchTransform: (Set<String>, DocFilter?, Int, Boolean) -> Unit,
     onOpenCollage: (List<String>) -> Unit,
@@ -144,6 +148,10 @@ fun DocumentDetailScreen(
     var showRename by remember { mutableStateOf(false) }
     var renameText by remember(doc.title) { mutableStateOf(doc.title) }
     var showMoveFolder by remember { mutableStateOf(false) }
+    var showTransferDialog by remember { mutableStateOf(false) }
+    var transferMoveMode by remember { mutableStateOf(true) }
+    var transferPageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var transferNewDocTitle by remember { mutableStateOf("") }
     var showBatchEdit by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
     var showBookSplit by remember { mutableStateOf(false) }
@@ -269,6 +277,17 @@ fun DocumentDetailScreen(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, null) },
                             onClick = { menuOpen = false; showRename = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move Page to Another Doc") },
+                            leadingIcon = { Icon(Icons.Rounded.DriveFileMove, null, tint = DayColors.CyanPrimary) },
+                            onClick = {
+                                menuOpen = false
+                                transferPageIds = currentPage?.let { setOf(it.id) } ?: emptySet()
+                                transferMoveMode = true
+                                transferNewDocTitle = "${doc.title} (Part)"
+                                showTransferDialog = true
+                            }
                         )
                         DropdownMenuItem(
                             text = { Text("Move to Folder") },
@@ -581,14 +600,17 @@ fun DocumentDetailScreen(
                     QuickActionOrb(Icons.Rounded.Share, "Share", modifier = Modifier.weight(1f)) {
                         showShareSheet = true
                     }
+                    QuickActionOrb(Icons.Rounded.DriveFileMove, "To Doc", accent = DayColors.CyanPrimary, containerColor = DayColors.CyanContainer, modifier = Modifier.weight(1f)) {
+                        transferPageIds = selectedIds
+                        transferMoveMode = true
+                        transferNewDocTitle = "${doc.title} (Part)"
+                        showTransferDialog = true
+                    }
                     QuickActionOrb(Icons.Rounded.Dashboard, "Collage", accent = Color(0xFF4F46E5), containerColor = Color(0xFFE0E7FF), modifier = Modifier.weight(1f)) {
                         onOpenCollage(targetPagePaths())
                     }
-                    QuickActionOrb(Icons.Rounded.AutoAwesome, "Batch Edit", accent = Color(0xFF0284C7), containerColor = Color(0xFFE0F2FE), modifier = Modifier.weight(1f)) {
+                    QuickActionOrb(Icons.Rounded.AutoAwesome, "Edit", accent = Color(0xFF0284C7), containerColor = Color(0xFFE0F2FE), modifier = Modifier.weight(1f)) {
                         showBatchEdit = true
-                    }
-                    QuickActionOrb(Icons.Rounded.SaveAlt, "Gallery", accent = Color(0xFF0D9488), containerColor = Color(0xFFCCFBF1), modifier = Modifier.weight(1f)) {
-                        onSaveToGallery(selectedIds)
                     }
                     QuickActionOrb(Icons.Rounded.Delete, "Delete", accent = DayColors.Danger, containerColor = DayColors.DangerSoft, modifier = Modifier.weight(1f)) {
                         onDeletePages(selectedIds)
@@ -777,6 +799,91 @@ fun DocumentDetailScreen(
                 }
             },
             confirmButton = { TextButton(onClick = { showMoveFolder = false }) { Text("Close") } }
+        )
+    }
+
+    if (showTransferDialog && transferPageIds.isNotEmpty()) {
+        val otherDocs = allDocuments.filter { it.id != doc.id }
+        AlertDialog(
+            onDismissRequest = { showTransferDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text("${if (transferMoveMode) "Move" else "Copy"} ${transferPageIds.size} Page(s)")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassChip("Move", selected = transferMoveMode) { transferMoveMode = true }
+                        GlassChip("Copy", selected = !transferMoveMode) { transferMoveMode = false }
+                    }
+                    OutlinedTextField(
+                        value = transferNewDocTitle,
+                        onValueChange = { transferNewDocTitle = it },
+                        label = { Text("New document title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    GlassChip("+ Create New Document", selected = true) {
+                        val ids = transferPageIds
+                        val move = transferMoveMode
+                        val title = transferNewDocTitle
+                        showTransferDialog = false
+                        selectMode = false
+                        selectedIds = emptySet()
+                        onTransferPagesToDoc(ids, null, title, move)
+                    }
+                    if (otherDocs.isNotEmpty()) {
+                        Text(
+                            "Or pick an existing document:",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = DayColors.CyanPrimary
+                        )
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().height((otherDocs.size * 58).coerceAtMost(240).dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(otherDocs, key = { it.id }) { target ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(DayColors.CyanContainer.copy(alpha = 0.55f))
+                                        .clickable {
+                                            val ids = transferPageIds
+                                            val move = transferMoveMode
+                                            showTransferDialog = false
+                                            selectMode = false
+                                            selectedIds = emptySet()
+                                            onTransferPagesToDoc(ids, target.id, null, move)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Description, null, tint = DayColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            target.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${target.pages.size}p · ${target.folder}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = DayColors.InkMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTransferDialog = false }) { Text("Close") }
+            }
         )
     }
 

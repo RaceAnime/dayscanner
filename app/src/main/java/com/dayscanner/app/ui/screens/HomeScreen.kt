@@ -1,10 +1,12 @@
 package com.dayscanner.app.ui.screens
 
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,11 +34,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForwardIos
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
@@ -57,6 +61,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -91,6 +96,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     state: MainUiState,
@@ -111,13 +117,32 @@ fun HomeScreen(
     onQuickShare: (ScanDocument) -> Unit = {},
     onQuickCollage: (ScanDocument) -> Unit = {},
     onQuickPrint: (ScanDocument) -> Unit = {},
-    onQuickMoveIdFolder: (ScanDocument) -> Unit = {}
+    onQuickMoveIdFolder: (ScanDocument) -> Unit = {},
+    onMergeDocs: (List<String>, String, Boolean) -> Unit = { _, _, _ -> },
+    onDeleteDocs: (Set<String>) -> Unit = {},
+    onMoveDocsFolder: (Set<String>, String) -> Unit = { _, _ -> }
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showNewFolder by remember { mutableStateOf(false) }
     var folderInput by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<ScanDocument?>(null) }
     var renameText by remember { mutableStateOf("") }
+
+    // Long-press multi-select state (for merging, moving, or bulk deleting documents!)
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedDocIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showMergeDialog by remember { mutableStateOf(false) }
+    var mergeTitle by remember { mutableStateOf("") }
+    var mergeDeleteOriginals by remember { mutableStateOf(false) }
+    var showBulkMoveDialog by remember { mutableStateOf(false) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
+
+    fun toggleDocSelect(docId: String) {
+        selectedDocIds = if (docId in selectedDocIds) selectedDocIds - docId else selectedDocIds + docId
+        if (selectedDocIds.isEmpty()) selectMode = false
+    }
+
+    val allSelected = docs.isNotEmpty() && selectedDocIds.size == docs.size
 
     Column(
         modifier = Modifier
@@ -126,11 +151,85 @@ fun HomeScreen(
     ) {
         Spacer(Modifier.height(14.dp))
 
-        // Header bar
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        // Header bar (adapts cleanly for multi-select merge mode!)
+        if (selectMode) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                GlassIconButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "Cancel selection",
+                    onClick = {
+                        selectMode = false
+                        selectedDocIds = emptyList()
+                    }
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "${selectedDocIds.size} selected",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontSize = 21.sp
+                    )
+                    Text(
+                        "Tap more docs to merge, move, or delete",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = DayColors.InkMuted
+                    )
+                }
+                GlassChip(if (allSelected) "None" else "All", selected = allSelected) {
+                    selectedDocIds = if (allSelected) emptyList() else docs.map { it.id }
+                    if (selectedDocIds.isEmpty()) selectMode = false
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            GlassCard(
+                shape = RoundedCornerShape(20.dp),
+                strong = true,
+                elevation = 8.dp,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    QuickActionOrb(
+                        icon = Icons.Rounded.MergeType,
+                        label = "Merge (${selectedDocIds.size})",
+                        accent = if (selectedDocIds.size >= 2) DayColors.CyanPrimary else DayColors.InkMuted,
+                        containerColor = if (selectedDocIds.size >= 2) DayColors.CyanContainer else Color(0xFFE5EEF0),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (selectedDocIds.size >= 2) {
+                                val firstTitle = docs.firstOrNull { it.id == selectedDocIds.first() }?.title ?: "Documents"
+                                mergeTitle = "Merged $firstTitle"
+                                mergeDeleteOriginals = false
+                                showMergeDialog = true
+                            }
+                        }
+                    )
+                    QuickActionOrb(
+                        icon = Icons.Rounded.DriveFileMove,
+                        label = "Folder",
+                        accent = Color(0xFF0284C7),
+                        containerColor = Color(0xFFE0F2FE),
+                        modifier = Modifier.weight(1f),
+                        onClick = { showBulkMoveDialog = true }
+                    )
+                    QuickActionOrb(
+                        icon = Icons.Rounded.Delete,
+                        label = "Delete",
+                        accent = DayColors.Danger,
+                        containerColor = DayColors.DangerSoft,
+                        modifier = Modifier.weight(1f),
+                        onClick = { confirmBulkDelete = true }
+                    )
+                }
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
             Box(
                 modifier = Modifier
                     .size(44.dp)
@@ -191,6 +290,7 @@ fun HomeScreen(
                 contentDescription = "Toggle layout",
                 onClick = onToggleGrid
             )
+            }
         }
 
         Spacer(Modifier.height(14.dp))
@@ -511,9 +611,23 @@ fun HomeScreen(
                 modifier = Modifier.weight(1f)
             ) {
                 items(docs, key = { it.id }) { doc ->
+                    val isSelected = doc.id in selectedDocIds
                     DocumentGridCard(
                         doc = doc,
-                        onOpen = { onNavigate(AppRoute.DocDetail(doc.id)) },
+                        selectMode = selectMode,
+                        selected = isSelected,
+                        onOpen = {
+                            if (selectMode) toggleDocSelect(doc.id)
+                            else onNavigate(AppRoute.DocDetail(doc.id))
+                        },
+                        onLongPress = {
+                            if (!selectMode) {
+                                selectMode = true
+                                selectedDocIds = listOf(doc.id)
+                            } else {
+                                toggleDocSelect(doc.id)
+                            }
+                        },
                         onToggleStar = { onToggleStar(doc.id) },
                         onRename = {
                             renameTarget = doc
@@ -531,9 +645,23 @@ fun HomeScreen(
                 modifier = Modifier.weight(1f)
             ) {
                 items(docs, key = { it.id }) { doc ->
+                    val isSelected = doc.id in selectedDocIds
                     DocumentListCard(
                         doc = doc,
-                        onOpen = { onNavigate(AppRoute.DocDetail(doc.id)) },
+                        selectMode = selectMode,
+                        selected = isSelected,
+                        onOpen = {
+                            if (selectMode) toggleDocSelect(doc.id)
+                            else onNavigate(AppRoute.DocDetail(doc.id))
+                        },
+                        onLongPress = {
+                            if (!selectMode) {
+                                selectMode = true
+                                selectedDocIds = listOf(doc.id)
+                            } else {
+                                toggleDocSelect(doc.id)
+                            }
+                        },
                         onToggleStar = { onToggleStar(doc.id) },
                         onRename = {
                             renameTarget = doc
@@ -593,12 +721,108 @@ fun HomeScreen(
             }
         )
     }
+
+    if (showMergeDialog) {
+        val totalPages = selectedDocIds.sumOf { id -> docs.firstOrNull { it.id == id }?.pages?.size ?: 0 }
+        AlertDialog(
+            onDismissRequest = { showMergeDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Merge ${selectedDocIds.size} Documents") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Combines $totalPages pages in the order you selected them.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = DayColors.InkMuted
+                    )
+                    OutlinedTextField(
+                        value = mergeTitle,
+                        onValueChange = { mergeTitle = it },
+                        label = { Text("Merged document name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "Delete originals after merging",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = mergeDeleteOriginals,
+                            onCheckedChange = { mergeDeleteOriginals = it }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ids = selectedDocIds
+                    val title = mergeTitle
+                    val drop = mergeDeleteOriginals
+                    showMergeDialog = false
+                    selectMode = false
+                    selectedDocIds = emptyList()
+                    onMergeDocs(ids, title, drop)
+                }) { Text("Merge", color = DayColors.CyanPrimary, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMergeDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showBulkMoveDialog) {
+        AlertDialog(
+            onDismissRequest = { showBulkMoveDialog = false },
+            title = { Text("Move ${selectedDocIds.size} Doc(s) to Folder") },
+            text = {
+                Column {
+                    state.settings.customFolders.forEach { folder ->
+                        TextButton(
+                            onClick = {
+                                val ids = selectedDocIds.toSet()
+                                showBulkMoveDialog = false
+                                selectMode = false
+                                selectedDocIds = emptyList()
+                                onMoveDocsFolder(ids, folder)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(folder, color = DayColors.DeepTeal) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBulkMoveDialog = false }) { Text("Close") } }
+        )
+    }
+
+    if (confirmBulkDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            title = { Text("Delete ${selectedDocIds.size} Documents?") },
+            text = { Text("This permanently deletes the selected documents and all their pages.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ids = selectedDocIds.toSet()
+                    confirmBulkDelete = false
+                    selectMode = false
+                    selectedDocIds = emptyList()
+                    onDeleteDocs(ids)
+                }) { Text("Delete", color = DayColors.Danger) }
+            },
+            dismissButton = { TextButton(onClick = { confirmBulkDelete = false }) { Text("Cancel") } }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DocumentGridCard(
     doc: ScanDocument,
+    selectMode: Boolean = false,
+    selected: Boolean = false,
     onOpen: () -> Unit,
+    onLongPress: () -> Unit = {},
     onToggleStar: () -> Unit,
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
@@ -620,9 +844,15 @@ private fun DocumentGridCard(
     GlassCard(
         shape = RoundedCornerShape(20.dp),
         strong = true,
-        elevation = 6.dp,
+        elevation = if (selected) 10.dp else 6.dp,
         contentPadding = PaddingValues(8.dp),
-        onClick = onOpen
+        modifier = Modifier
+            .then(
+                if (selected) Modifier.border(2.5.dp, DayColors.CyanPrimary, RoundedCornerShape(20.dp))
+                else Modifier
+            )
+            .clip(RoundedCornerShape(20.dp))
+            .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
     ) {
         Column {
             Box(
@@ -657,23 +887,40 @@ private fun DocumentGridCard(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                // Star pill
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.85f))
-                        .clickable { onToggleStar() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        if (doc.starred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                        contentDescription = "Star",
-                        tint = if (doc.starred) Color(0xFFF59E0B) else DayColors.InkMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
+                // Star pill or multi-select checkmark
+                if (selectMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) DayColors.CyanPrimary else Color.White.copy(alpha = 0.85f))
+                            .border(1.5.dp, if (selected) Color.White else DayColors.InkMuted, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Icon(Icons.Rounded.CheckCircle, "Selected", tint = Color.White, modifier = Modifier.size(22.dp))
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.85f))
+                            .clickable { onToggleStar() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (doc.starred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                            contentDescription = "Star",
+                            tint = if (doc.starred) Color(0xFFF59E0B) else DayColors.InkMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
                 if (doc.combinedOcrText.isNotBlank()) {
                     Box(
@@ -730,10 +977,14 @@ private fun DocumentGridCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DocumentListCard(
     doc: ScanDocument,
+    selectMode: Boolean = false,
+    selected: Boolean = false,
     onOpen: () -> Unit,
+    onLongPress: () -> Unit = {},
     onToggleStar: () -> Unit,
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
@@ -755,12 +1006,33 @@ private fun DocumentListCard(
     GlassCard(
         shape = RoundedCornerShape(20.dp),
         strong = true,
-        elevation = 4.dp,
+        elevation = if (selected) 8.dp else 4.dp,
         contentPadding = PaddingValues(10.dp),
-        onClick = onOpen,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (selected) Modifier.border(2.5.dp, DayColors.CyanPrimary, RoundedCornerShape(20.dp))
+                else Modifier
+            )
+            .clip(RoundedCornerShape(20.dp))
+            .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selectMode) {
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(if (selected) DayColors.CyanPrimary else Color.White.copy(alpha = 0.85f))
+                        .border(1.5.dp, if (selected) DayColors.CyanPrimary else DayColors.InkMuted, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (selected) {
+                        Icon(Icons.Rounded.CheckCircle, "Selected", tint = Color.White, modifier = Modifier.size(20.dp))
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+            }
             Box(
                 modifier = Modifier
                     .size(width = 56.dp, height = 72.dp)

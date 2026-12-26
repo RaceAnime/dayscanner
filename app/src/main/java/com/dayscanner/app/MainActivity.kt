@@ -335,7 +335,10 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         },
                         onQuickMoveIdFolder = { doc ->
                             vm.moveDocumentToFolder(doc.id, "ID Cards")
-                        }
+                        },
+                        onMergeDocs = vm::mergeDocuments,
+                        onDeleteDocs = vm::deleteDocuments,
+                        onMoveDocsFolder = vm::moveDocumentsToFolder
                     )
                 }
                 is AppRoute.DocDetail -> {
@@ -343,6 +346,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                     if (doc != null) {
                         DocumentDetailScreen(
                             doc = doc,
+                            allDocuments = state.documents,
                             folders = state.settings.customFolders,
                             onBack = { vm.navigate(AppRoute.Home) },
                             onAddPageScan = { launchScanner(doc.id) },
@@ -355,6 +359,9 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                             onMovePage = { idx, delta -> vm.movePage(doc.id, idx, delta) },
                             onMoveSelectedTo = { ids, target -> vm.moveSelectedPagesTo(doc.id, ids, target) },
                             onShiftSelected = { ids, dir -> vm.shiftSelectedPages(doc.id, ids, dir) },
+                            onTransferPagesToDoc = { ids, targetId, newTitle, move ->
+                                vm.transferPagesToDoc(doc.id, ids, targetId, newTitle, move)
+                            },
                             onSplitOddEven = { rev, action -> vm.splitDocOddEven(doc.id, rev, action) },
                             onBatchTransform = { ids, flt, rot, trim ->
                                 vm.batchTransformPages(doc.id, ids, flt, rot, trim)

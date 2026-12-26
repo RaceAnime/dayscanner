@@ -40,6 +40,7 @@ import com.dayscanner.app.engine.PassportPhotoItem
 import com.dayscanner.app.engine.PassportSheetOptions
 import com.dayscanner.app.engine.PassportSheetRenderer
 import com.dayscanner.app.engine.PdfEngine
+import com.dayscanner.app.engine.PptxCanvasRenderer
 import com.dayscanner.app.engine.PrintHelper
 import com.dayscanner.app.engine.ReaderSettings
 import com.dayscanner.app.engine.UniversalFileEngine
@@ -378,6 +379,184 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             navigate(AppRoute.Home)
         }
         toast("Deleted \"${target.title}\"")
+    }
+
+    fun deleteDocuments(docIds: Set<String>) {
+        if (docIds.isEmpty()) return
+        val targets = _state.value.documents.filter { it.id in docIds }
+        val updated = _state.value.documents.filterNot { it.id in docIds }
+        persistDocs(updated)
+        viewModelScope.launch(Dispatchers.IO) {
+            targets.forEach { repo.deleteDocumentFiles(it) }
+        }
+        toast("Deleted ${targets.size} document${if (targets.size == 1) "" else "s"}")
+    }
+
+    fun moveDocumentsToFolder(docIds: Set<String>, folder: String) {
+        if (docIds.isEmpty()) return
+        val updated = _state.value.documents.map { doc ->
+            if (doc.id in docIds) doc.copy(folder = folder, updatedAt = System.currentTimeMillis()) else doc
+        }
+        persistDocs(updated)
+        toast("Moved ${docIds.size} doc${if (docIds.size == 1) "" else "s"} to $folder")
+    }
+
+    fun mergeDocuments(docIds: List<String>, newTitle: String, deleteOriginals: Boolean) {
+        val sources = docIds.mapNotNull { id -> _state.value.documents.firstOrNull { it.id == id } }
+        if (sources.size < 2) {
+            toast("Select at least 2 documents to merge")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Merging ${sources.size} documents…") }
+            val mergedId = withContext(Dispatchers.IO) {
+                runCatching {
+                    val newId = UUID.randomUUID().toString()
+                    val combinedPages = mutableListOf<ScanPage>()
+                    sources.forEach { srcDoc ->
+                        srcDoc.pages.forEach { sp ->
+                            val pid = UUID.randomUUID().toString()
+                            val newOrig = repo.newPageFile(newId, pid, "orig")
+                            val newProc = repo.newPageFile(newId, pid, "proc")
+                            val origFile = File(sp.originalPath)
+                            val procFile = File(sp.processedPath)
+                            if (origFile.exists()) origFile.copyTo(newOrig, overwrite = true)
+                            else if (procFile.exists()) procFile.copyTo(newOrig, overwrite = true)
+                            if (procFile.exists()) procFile.copyTo(newProc, overwrite = true)
+                            else if (newOrig.exists()) newOrig.copyTo(newProc, overwrite = true)
+                            if (newProc.exists()) {
+                                combinedPages.add(
+                                    sp.copy(
+                                        id = pid,
+                                        originalPath = newOrig.absolutePath,
+                                        processedPath = newProc.absolutePath
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if (combinedPages.isEmpty()) error("Selected documents have no pages")
+                    val merged = ScanDocument(
+                        id = newId,
+                        title = newTitle.trim().ifBlank { "Merged ${sources.first().title}" },
+                        folder = sources.first().folder,
+                        pages = combinedPages
+                    )
+                    val remaining = if (deleteOriginals) {
+                        val drop = docIds.toSet()
+                        sources.forEach { repo.deleteDocumentFiles(it) }
+                        _state.value.documents.filterNot { it.id in drop }
+                    } else {
+                        _state.value.documents
+                    }
+                    persistDocs(listOf(merged) + remaining)
+                    newId
+                }.getOrNull()
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (mergedId != null) {
+                navigate(AppRoute.DocDetail(mergedId))
+                toast("Merged ${sources.size} documents!")
+            } else {
+                toast("Merge failed")
+            }
+        }
+    }
+
+    fun transferPagesToDoc(
+        sourceDocId: String,
+        pageIds: Set<String>,
+        targetDocId: String?,
+        newDocTitle: String?,
+        move: Boolean
+    ) {
+        val srcDoc = getDocument(sourceDocId) ?: return
+        val pagesToTransfer = srcDoc.pages.filter { it.id in pageIds }
+        if (pagesToTransfer.isEmpty()) {
+            toast("No pages selected")
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    busyMessage = if (move) "Moving ${pagesToTransfer.size} page(s)…" else "Copying ${pagesToTransfer.size} page(s)…"
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val destId = targetDocId ?: UUID.randomUUID().toString()
+                    val copied = pagesToTransfer.mapNotNull { sp ->
+                        val pid = UUID.randomUUID().toString()
+                        val newOrig = repo.newPageFile(destId, pid, "orig")
+                        val newProc = repo.newPageFile(destId, pid, "proc")
+                        val origF = File(sp.originalPath)
+                        val procF = File(sp.processedPath)
+                        if (origF.exists()) origF.copyTo(newOrig, overwrite = true)
+                        else if (procF.exists()) procF.copyTo(newOrig, overwrite = true)
+                        if (procF.exists()) procF.copyTo(newProc, overwrite = true)
+                        else if (newOrig.exists()) newOrig.copyTo(newProc, overwrite = true)
+                        if (!newProc.exists()) return@mapNotNull null
+                        sp.copy(
+                            id = pid,
+                            originalPath = newOrig.absolutePath,
+                            processedPath = newProc.absolutePath
+                        )
+                    }
+                    if (copied.isEmpty()) error("Could not copy pages")
+
+                    val now = System.currentTimeMillis()
+                    val nextDocs = _state.value.documents.toMutableList()
+                    if (targetDocId != null) {
+                        val idx = nextDocs.indexOfFirst { it.id == targetDocId }
+                        if (idx == -1) error("Target document not found")
+                        val existing = nextDocs[idx]
+                        nextDocs[idx] = existing.copy(pages = existing.pages + copied, updatedAt = now)
+                    } else {
+                        val fresh = ScanDocument(
+                            id = destId,
+                            title = newDocTitle?.trim()?.ifBlank { "${srcDoc.title} (Part)" } ?: "${srcDoc.title} (Part)",
+                            folder = srcDoc.folder,
+                            pages = copied
+                        )
+                        nextDocs.add(0, fresh)
+                    }
+
+                    var srcDeleted = false
+                    if (move) {
+                        val sIdx = nextDocs.indexOfFirst { it.id == sourceDocId }
+                        if (sIdx != -1) {
+                            val remPages = nextDocs[sIdx].pages.filterNot { it.id in pageIds }
+                            if (remPages.isEmpty()) {
+                                val old = nextDocs.removeAt(sIdx)
+                                repo.deleteDocumentFiles(old)
+                                srcDeleted = true
+                            } else {
+                                pagesToTransfer.forEach { sp ->
+                                    runCatching { File(sp.originalPath).delete() }
+                                    runCatching { File(sp.processedPath).delete() }
+                                }
+                                nextDocs[sIdx] = nextDocs[sIdx].copy(pages = remPages, updatedAt = now)
+                            }
+                        }
+                    }
+                    persistDocs(nextDocs)
+                    destId to srcDeleted
+                }.getOrNull()
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (result != null) {
+                val (destId, srcDeleted) = result
+                val verb = if (move) "Moved" else "Copied"
+                val targetName = _state.value.documents.firstOrNull { it.id == destId }?.title ?: "document"
+                toast("$verb ${pagesToTransfer.size} page(s) to \"$targetName\"")
+                if (srcDeleted || targetDocId == null) {
+                    navigate(AppRoute.DocDetail(destId))
+                }
+            } else {
+                toast("Could not transfer pages")
+            }
+        }
     }
 
     fun duplicateDocument(docId: String) {
@@ -1607,26 +1786,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun convertPreviewToDocument(preview: ParsedFilePreview) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Converting ${preview.kind.label} to pages…") }
+            _state.update { it.copy(isBusy = true, busyMessage = "Importing ${preview.kind.label} with full layout…") }
             val docId = withContext(Dispatchers.IO) {
                 runCatching {
-                    val bmps = renderPreviewBitmaps(preview)
-                    if (bmps.isEmpty()) error("Nothing to convert")
                     val id = UUID.randomUUID().toString()
-                    val pages = bmps.map { bmp ->
-                        val pid = UUID.randomUUID().toString()
-                        val orig = repo.newPageFile(id, pid, "orig")
-                        val proc = repo.newPageFile(id, pid, "proc")
-                        ImageProcessor.saveJpeg(bmp, orig, 95)
-                        orig.copyTo(proc, overwrite = true)
-                        bmp.recycle()
-                        ScanPage(
-                            id = pid,
-                            originalPath = orig.absolutePath,
-                            processedPath = proc.absolutePath,
-                            filter = DocFilter.ORIGINAL
-                        )
+
+                    // 1) Prefer true WYSIWYG pre-rendered slide/page image files copied directly (zero quality loss!)
+                    val directPaths = when {
+                        preview.renderedPagePaths.isNotEmpty() -> preview.renderedPagePaths.filter { File(it).exists() }
+                        preview.kind == FileFormatKind.PPTX -> {
+                            val fromSlides = preview.slides.mapNotNull { it.embeddedImagePath }.filter { File(it).exists() }
+                            if (fromSlides.isNotEmpty()) fromSlides
+                            else {
+                                val src = File(preview.cachedPath)
+                                if (src.exists()) {
+                                    PptxCanvasRenderer.renderPresentation(src, repo.cameraCacheDir, outWidthPx = 1600)
+                                        .map { it.imagePath }
+                                } else emptyList()
+                            }
+                        }
+                        else -> emptyList()
                     }
+
+                    val pages = if (directPaths.isNotEmpty()) {
+                        directPaths.mapIndexed { idx, srcPath ->
+                            val pid = UUID.randomUUID().toString()
+                            val orig = repo.newPageFile(id, pid, "orig")
+                            val proc = repo.newPageFile(id, pid, "proc")
+                            File(srcPath).copyTo(orig, overwrite = true)
+                            orig.copyTo(proc, overwrite = true)
+                            val slideOcr = preview.slides.getOrNull(idx)?.let { s ->
+                                (listOf(s.title) + s.bullets).filter { it.isNotBlank() }.joinToString("\n")
+                            }.orEmpty()
+                            ScanPage(
+                                id = pid,
+                                originalPath = orig.absolutePath,
+                                processedPath = proc.absolutePath,
+                                filter = DocFilter.ORIGINAL,
+                                ocrText = slideOcr
+                            )
+                        }
+                    } else {
+                        val bmps = renderPreviewBitmaps(preview)
+                        if (bmps.isEmpty()) error("Nothing to convert")
+                        bmps.map { bmp ->
+                            val pid = UUID.randomUUID().toString()
+                            val orig = repo.newPageFile(id, pid, "orig")
+                            val proc = repo.newPageFile(id, pid, "proc")
+                            ImageProcessor.saveJpeg(bmp, orig, 95)
+                            orig.copyTo(proc, overwrite = true)
+                            bmp.recycle()
+                            ScanPage(
+                                id = pid,
+                                originalPath = orig.absolutePath,
+                                processedPath = proc.absolutePath,
+                                filter = DocFilter.ORIGINAL
+                            )
+                        }
+                    }
+
                     val doc = ScanDocument(
                         id = id,
                         title = preview.fileName.substringBeforeLast('.').ifBlank { repo.defaultTitle(preview.kind.ext.uppercase()) },
@@ -1640,7 +1858,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             if (docId != null) {
                 navigate(AppRoute.DocDetail(docId))
-                toast("Imported as editable document!")
+                toast("Imported with full formatting!")
             } else {
                 toast("Conversion failed")
             }
