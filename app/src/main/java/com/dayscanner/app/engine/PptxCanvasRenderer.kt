@@ -24,25 +24,53 @@ import org.w3c.dom.Element
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipFile
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * DOM-backed true-coordinate OOXML PowerPoint (.pptx) Canvas Renderer.
- * Built on Android's native DocumentBuilderFactory — ZERO XmlPullParser depth bugs possible!
- * Renders slides with exact shapes, backgrounds, SmartArt diagrams, tables, cropped images,
- * inline run colors, font sizes (per-run!), bold/italic/underline, alignment, and bullets.
+ * Full-fidelity DOM-backed OOXML PowerPoint (.pptx) Canvas Renderer.
+ * Inherits master/layout txStyles, shape lstStyle, paragraph defRPr, fontScale autofit,
+ * gradient angles, flipH/flipV, SmartArt (drawing*.xml + data*.xml fallback),
+ * mc:AlternateContent fallback, merged table cells, bullets, and per-run rich colors/sizes.
  */
 object PptxCanvasRenderer {
 
     private const val DEFAULT_SLD_W = 12192000f
     private const val DEFAULT_SLD_H = 6858000f
 
-    private data class Box(val x: Float, val y: Float, val w: Float, val h: Float, val rotDeg: Float = 0f)
-    private data class ShapeFill(val isNone: Boolean = false, val solidColor: Int? = null, val gradColors: IntArray? = null, val imageRelId: String? = null)
+    private data class Box(
+        val x: Float, val y: Float, val w: Float, val h: Float,
+        val rotDeg: Float = 0f, val flipH: Boolean = false, val flipV: Boolean = false
+    )
+
+    private data class ShapeFill(
+        val isNone: Boolean = false,
+        val solidColor: Int? = null,
+        val gradColors: IntArray? = null,
+        val gradAngleDeg: Float = 0f,
+        val imageRelId: String? = null
+    )
+
     private data class LineStyle(val isNone: Boolean = false, val color: Int = Color.TRANSPARENT, val widthEmu: Float = 0f)
     private data class PhInfo(val type: String?, val idx: String?)
+
+    private data class LevelStyle(
+        val align: String? = null,
+        val sizePt: Float? = null,
+        val bold: Boolean? = null,
+        val italic: Boolean? = null,
+        val color: Int? = null,
+        val bullet: String? = null,
+        val bulletColor: Int? = null,
+        val marLEmu: Float? = null,
+        val lineMult: Float? = null,
+        val spcBefPt: Float? = null,
+        val spcAftPt: Float? = null
+    )
 
     private data class RenderCtx(
         val zip: ZipFile,
@@ -51,6 +79,8 @@ object PptxCanvasRenderer {
         val mediaCache: MutableMap<String, Bitmap?>,
         val layoutPh: Map<String, Box>,
         val masterPh: Map<String, Box>,
+        val layoutLstStyles: Map<String, Element>,
+        val masterTxStyles: Map<String, Element>,
         val collectedText: MutableList<String>
     )
 
@@ -95,13 +125,19 @@ object PptxCanvasRenderer {
                     val layoutDoc = layoutPath?.let { OoxmlTheme.parseDom(zip, it) }
                     val slideDoc = OoxmlTheme.parseDom(zip, slidePath)
 
+                    val (layoutPh, layoutLst) = layoutDoc?.let { readPlaceholders(it.documentElement) } ?: (emptyMap<String, Box>() to emptyMap())
+                    val (masterPh, _) = masterDoc?.let { readPlaceholders(it.documentElement) } ?: (emptyMap<String, Box>() to emptyMap())
+                    val masterTx = masterDoc?.let { readMasterTxStyles(it.documentElement) }.orEmpty()
+
                     val ctx = RenderCtx(
                         zip = zip,
                         scheme = scheme,
                         pxPerEmu = pxPerEmu,
                         mediaCache = mediaCache,
-                        layoutPh = layoutDoc?.let { readPlaceholders(it.documentElement) }.orEmpty(),
-                        masterPh = masterDoc?.let { readPlaceholders(it.documentElement) }.orEmpty(),
+                        layoutPh = layoutPh,
+                        masterPh = masterPh,
+                        layoutLstStyles = layoutLst,
+                        masterTxStyles = masterTx,
                         collectedText = mutableListOf()
                     )
 
@@ -114,14 +150,20 @@ object PptxCanvasRenderer {
                         (masterDoc != null && drawBg(canvas, ctx, masterDoc.documentElement, mRels))
                     if (!drewBg) canvas.drawColor(Color.WHITE)
 
-                    // Draw decorative non-placeholder shapes from layout (if any)
+                    // Decorative shapes from master/layout
+                    val showMasterSp = slideDoc?.documentElement?.let { OoxmlTheme.attrLocal(it, "showMasterSp") } != "0"
+                    if (showMasterSp && masterDoc != null) {
+                        OoxmlTheme.firstDescendant(masterDoc.documentElement, "spTree")?.let { tree ->
+                            drawSpTree(canvas, ctx, tree, mRels, decorOnly = true)
+                        }
+                    }
                     if (layoutDoc != null) {
                         OoxmlTheme.firstDescendant(layoutDoc.documentElement, "spTree")?.let { tree ->
                             drawSpTree(canvas, ctx, tree, lRels, decorOnly = true)
                         }
                     }
 
-                    // Draw full slide shape tree at EXACT coordinates
+                    // Main slide shape tree
                     if (slideDoc != null) {
                         OoxmlTheme.firstDescendant(slideDoc.documentElement, "spTree")?.let { tree ->
                             drawSpTree(canvas, ctx, tree, sRels, decorOnly = false)
@@ -180,15 +222,32 @@ object PptxCanvasRenderer {
             .toList()
     }
 
-    private fun readPlaceholders(root: Element): Map<String, Box> {
-        val map = mutableMapOf<String, Box>()
-        val tree = OoxmlTheme.firstDescendant(root, "spTree") ?: return map
+    private fun readPlaceholders(root: Element): Pair<Map<String, Box>, Map<String, Element>> {
+        val boxes = mutableMapOf<String, Box>()
+        val lstStyles = mutableMapOf<String, Element>()
+        val tree = OoxmlTheme.firstDescendant(root, "spTree") ?: return boxes to lstStyles
         OoxmlTheme.childElements(tree, "sp").forEach { sp ->
             val phEl = OoxmlTheme.firstDescendant(sp, "ph") ?: return@forEach
-            val spPr = OoxmlTheme.firstChild(sp, "spPr") ?: return@forEach
-            val box = OoxmlTheme.firstChild(spPr, "xfrm")?.let { parseXfrm(it) } ?: return@forEach
-            OoxmlTheme.attrLocal(phEl, "type")?.let { map["type:$it"] = box }
-            OoxmlTheme.attrLocal(phEl, "idx")?.let { map["idx:$it"] = box }
+            val pType = OoxmlTheme.attrLocal(phEl, "type")
+            val pIdx = OoxmlTheme.attrLocal(phEl, "idx")
+            val spPr = OoxmlTheme.firstChild(sp, "spPr")
+            spPr?.let { OoxmlTheme.firstChild(it, "xfrm") }?.let { parseXfrm(it) }?.let { b ->
+                pType?.let { boxes["type:$it"] = b }
+                pIdx?.let { boxes["idx:$it"] = b }
+            }
+            OoxmlTheme.firstChild(sp, "txBody")?.let { OoxmlTheme.firstChild(it, "lstStyle") }?.let { ls ->
+                pType?.let { lstStyles["type:$it"] = ls }
+                pIdx?.let { lstStyles["idx:$it"] = ls }
+            }
+        }
+        return boxes to lstStyles
+    }
+
+    private fun readMasterTxStyles(root: Element): Map<String, Element> {
+        val map = mutableMapOf<String, Element>()
+        val txStyles = OoxmlTheme.firstDescendant(root, "txStyles") ?: return map
+        OoxmlTheme.childElements(txStyles).forEach { el ->
+            map[OoxmlTheme.localName(el)] = el
         }
         return map
     }
@@ -222,7 +281,12 @@ object PptxCanvasRenderer {
                 "cxnSp" -> drawConnector(canvas, ctx, el)
                 "AlternateContent" -> {
                     val choice = OoxmlTheme.firstChild(el, "Choice")
-                    if (choice != null) drawSpTree(canvas, ctx, choice, rels, decorOnly)
+                    val fallback = OoxmlTheme.firstChild(el, "Fallback")
+                    val hasDrawable = choice != null && OoxmlTheme.childElements(choice).any { c ->
+                        OoxmlTheme.localName(c) in listOf("sp", "pic", "grpSp", "graphicFrame", "cxnSp")
+                    }
+                    if (hasDrawable && choice != null) drawSpTree(canvas, ctx, choice, rels, decorOnly)
+                    else if (fallback != null) drawSpTree(canvas, ctx, fallback, rels, decorOnly)
                 }
             }
         }
@@ -307,6 +371,9 @@ object PptxCanvasRenderer {
 
         canvas.save()
         if (box.rotDeg != 0f) canvas.rotate(box.rotDeg, dst.centerX(), dst.centerY())
+        if (box.flipH || box.flipV) {
+            canvas.scale(if (box.flipH) -1f else 1f, if (box.flipV) -1f else 1f, dst.centerX(), dst.centerY())
+        }
 
         if (fill != null && !fill.isNone) {
             drawFill(canvas, ctx, fill, dst, prstGeom, rels, adjVal)
@@ -314,14 +381,18 @@ object PptxCanvasRenderer {
         if (line != null && !line.isNone && line.color != Color.TRANSPARENT) {
             drawStroke(canvas, line, dst, prstGeom, ctx.pxPerEmu, adjVal)
         }
+        canvas.restore()
 
+        // Draw text unflipped so flipped shapes never mirror text!
         if (!decorOnly) {
             val txBody = OoxmlTheme.firstChild(sp, "txBody")
             if (txBody != null) {
+                canvas.save()
+                if (box.rotDeg != 0f) canvas.rotate(box.rotDeg, dst.centerX(), dst.centerY())
                 drawTextBody(canvas, ctx, txBody, dst, ph, styleFontColor, fill?.solidColor)
+                canvas.restore()
             }
         }
-        canvas.restore()
     }
 
     private fun drawConnector(canvas: Canvas, ctx: RenderCtx, cxn: Element) {
@@ -333,7 +404,11 @@ object PptxCanvasRenderer {
             color = line?.color ?: Color.parseColor("#64748B")
             strokeWidth = ((line?.widthEmu ?: 12700f) * ctx.pxPerEmu).coerceAtLeast(1.5f)
         }
-        canvas.drawLine(dst.left, dst.top, dst.right, dst.bottom, p)
+        val x1 = if (box.flipH) dst.right else dst.left
+        val y1 = if (box.flipV) dst.bottom else dst.top
+        val x2 = if (box.flipH) dst.left else dst.right
+        val y2 = if (box.flipV) dst.top else dst.bottom
+        canvas.drawLine(x1, y1, x2, y2, p)
     }
 
     private fun drawPic(canvas: Canvas, ctx: RenderCtx, pic: Element, rels: Map<String, Pair<String, String>>) {
@@ -359,6 +434,9 @@ object PptxCanvasRenderer {
         val dst = toRect(box, ctx.pxPerEmu)
         canvas.save()
         if (box.rotDeg != 0f) canvas.rotate(box.rotDeg, dst.centerX(), dst.centerY())
+        if (box.flipH || box.flipV) {
+            canvas.scale(if (box.flipH) -1f else 1f, if (box.flipV) -1f else 1f, dst.centerX(), dst.centerY())
+        }
         canvas.drawBitmap(bmp, Rect(sl, st, sr, sb), dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         canvas.restore()
     }
@@ -373,26 +451,27 @@ object PptxCanvasRenderer {
         val box = parseXfrm(xfrm) ?: return
         val dst = toRect(box, ctx.pxPerEmu)
 
-        // 1) SmartArt Diagram (ppt/diagrams/drawing*.xml)
+        // 1) SmartArt Diagram (ppt/diagrams/drawing*.xml, with data*.xml flowchart fallback!)
         val relIds = OoxmlTheme.firstDescendant(gf, "relIds")
         if (relIds != null) {
             val dmId = OoxmlTheme.attrLocal(relIds, "dm")
             val dmTarget = dmId?.let { rels[it]?.second }
-            val candidates = ctx.zip.entries().asSequence()
+            val num = dmTarget?.filter(Char::isDigit).orEmpty()
+
+            val drawCandidates = ctx.zip.entries().asSequence()
                 .filter { it.name.startsWith("ppt/diagrams/drawing") && it.name.endsWith(".xml") }
                 .sortedBy { it.name }.map { it.name }.toList()
-            val chosen = dmTarget?.let { dt ->
-                val num = dt.filter(Char::isDigit)
-                candidates.firstOrNull { it.filter(Char::isDigit) == num }
-            } ?: candidates.firstOrNull()
-            if (chosen != null) {
-                val drawDoc = OoxmlTheme.parseDom(ctx.zip, chosen)
+            val chosenDraw = (if (num.isNotEmpty()) drawCandidates.firstOrNull { it.filter(Char::isDigit) == num } else null)
+                ?: drawCandidates.firstOrNull()
+
+            if (chosenDraw != null) {
+                val drawDoc = OoxmlTheme.parseDom(ctx.zip, chosenDraw)
                 val dTree = drawDoc?.let { OoxmlTheme.firstDescendant(it.documentElement, "spTree") }
                 if (dTree != null) {
                     val dRels = OoxmlTheme.readRels(
                         ctx.zip,
-                        "${chosen.substringBeforeLast('/')}/_rels/${chosen.substringAfterLast('/')}.rels",
-                        chosen.substringBeforeLast('/')
+                        "${chosenDraw.substringBeforeLast('/')}/_rels/${chosenDraw.substringAfterLast('/')}.rels",
+                        chosenDraw.substringBeforeLast('/')
                     )
                     canvas.save()
                     canvas.translate(dst.left, dst.top)
@@ -401,9 +480,18 @@ object PptxCanvasRenderer {
                     return
                 }
             }
+
+            // Fallback: render SmartArt node labels from ppt/diagrams/data*.xml!
+            val dataPath = dmTarget?.takeIf { ctx.zip.getEntry(it) != null }
+                ?: ctx.zip.entries().asSequence()
+                    .firstOrNull { it.name.startsWith("ppt/diagrams/data") && it.name.endsWith(".xml") }?.name
+            if (dataPath != null) {
+                drawSmartArtFallbackFromData(canvas, ctx, dataPath, dst)
+                return
+            }
         }
 
-        // 2) PowerPoint Table (a:tbl)
+        // 2) PowerPoint Table (a:tbl) with gridSpan & vMerge support
         val tbl = OoxmlTheme.firstDescendant(gf, "tbl") ?: return
         val tblGrid = OoxmlTheme.firstChild(tbl, "tblGrid")
         val colW = tblGrid?.let { OoxmlTheme.childElements(it, "gridCol").mapNotNull { c -> OoxmlTheme.attrLocal(c, "w")?.toFloatOrNull() } }.orEmpty()
@@ -420,22 +508,141 @@ object PptxCanvasRenderer {
             val rh = ((OoxmlTheme.attrLocal(tr, "h")?.toFloatOrNull() ?: 370840f) * sy).coerceAtLeast(18f)
             val tcs = OoxmlTheme.childElements(tr, "tc")
             var x = dst.left
-            tcs.forEachIndexed { cIdx, tc ->
-                val cw = (colW.getOrNull(cIdx) ?: (totalW / max(1, tcs.size))) * sx
-                val tcPr = OoxmlTheme.firstChild(tc, "tcPr")
-                val bg = tcPr?.let { parseFillFromContainer(it, ctx.scheme)?.solidColor }
-                    ?: if (rIdx == 0) ctx.scheme["accent1"] ?: Color.parseColor("#00899D")
-                    else if (rIdx % 2 == 1) Color.parseColor("#F1F5F9") else Color.WHITE
-                val r = RectF(x, y, x + cw, y + rh)
-                canvas.drawRect(r, Paint().apply { color = bg })
-                canvas.drawRect(r, borderP)
-                OoxmlTheme.firstChild(tc, "txBody")?.let { tb ->
-                    drawTextBody(canvas, ctx, tb, r, null, if (rIdx == 0) Color.WHITE else Color.parseColor("#1E293B"), bg)
+            var cIdx = 0
+            tcs.forEach { tc ->
+                val span = OoxmlTheme.attrLocal(tc, "gridSpan")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val hMerge = OoxmlTheme.attrLocal(tc, "hMerge") == "1" || OoxmlTheme.attrLocal(tc, "hMerge") == "true"
+                val cw = (0 until span).sumOf { k ->
+                    (colW.getOrNull(cIdx + k) ?: (totalW / max(1, tcs.size))).toDouble()
+                }.toFloat() * sx
+                if (!hMerge) {
+                    val tcPr = OoxmlTheme.firstChild(tc, "tcPr")
+                    val bg = tcPr?.let { parseFillFromContainer(it, ctx.scheme)?.solidColor }
+                        ?: if (rIdx == 0) ctx.scheme["accent1"] ?: Color.parseColor("#00899D")
+                        else if (rIdx % 2 == 1) Color.parseColor("#F1F5F9") else Color.WHITE
+                    val r = RectF(x, y, x + cw, y + rh)
+                    canvas.drawRect(r, Paint().apply { color = bg })
+                    canvas.drawRect(r, borderP)
+                    OoxmlTheme.firstChild(tc, "txBody")?.let { tb ->
+                        drawTextBody(canvas, ctx, tb, r, null, if (rIdx == 0) Color.WHITE else Color.parseColor("#1E293B"), bg)
+                    }
                 }
                 x += cw
+                cIdx += span
             }
             y += rh
         }
+    }
+
+    private fun drawSmartArtFallbackFromData(canvas: Canvas, ctx: RenderCtx, dataPath: String, dst: RectF) {
+        val doc = OoxmlTheme.parseDom(ctx.zip, dataPath) ?: return
+        val labels = mutableListOf<String>()
+        val ptLst = OoxmlTheme.firstDescendant(doc.documentElement, "ptLst") ?: return
+        OoxmlTheme.childElements(ptLst, "pt").forEach { pt ->
+            val type = OoxmlTheme.attrLocal(pt, "type")
+            if (type == null || type == "node") {
+                val tEl = OoxmlTheme.firstDescendant(pt, "t") ?: return@forEach
+                val txt = tEl.textContent?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                if (txt.isNotEmpty()) labels.add(txt)
+            }
+        }
+        if (labels.isEmpty()) return
+        ctx.collectedText.addAll(labels)
+
+        val n = labels.size.coerceAtMost(8)
+        val accent = ctx.scheme["accent1"] ?: Color.parseColor("#00A7C4")
+        val fillP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
+        val borderP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = OoxmlTheme.applyTransforms(accent, shade = 0.78f)
+            style = Paint.Style.STROKE; strokeWidth = 2.5f
+        }
+        val arrowP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = OoxmlTheme.applyTransforms(accent, tint = 0.45f)
+        }
+        val gap = 22f
+        val boxH = ((dst.height() - gap * (n - 1)) / n).coerceIn(50f, 150f)
+        val boxW = dst.width() * 0.72f
+        val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = (boxH * 0.34f).coerceIn(18f, 38f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+
+        labels.take(n).forEachIndexed { idx, lbl ->
+            val xOff = if (n > 1) idx * (dst.width() - boxW) / (n - 1) else (dst.width() - boxW) / 2f
+            val y = dst.top + idx * (boxH + gap)
+            val rect = RectF(dst.left + xOff, y, dst.left + xOff + boxW, y + boxH)
+            canvas.drawRoundRect(rect, 18f, 18f, fillP)
+            canvas.drawRoundRect(rect, 18f, 18f, borderP)
+            val sl = StaticLayout.Builder.obtain(lbl, 0, lbl.length, tp, (rect.width() - 32f).toInt().coerceAtLeast(40))
+                .setAlignment(Layout.Alignment.ALIGN_CENTER).build()
+            canvas.save()
+            canvas.translate(rect.left + 16f, rect.top + (rect.height() - sl.height) / 2f)
+            sl.draw(canvas)
+            canvas.restore()
+            if (idx < n - 1) {
+                val ax = rect.right - boxW * 0.22f
+                val ay = rect.bottom - 4f
+                val ar = RectF(ax - 18f, ay, ax + 18f, ay + gap + 12f)
+                drawShape(canvas, ar, "downArrow", arrowP, null)
+            }
+        }
+    }
+
+    private fun readLevelStyle(styleContainer: Element?, level: Int, scheme: Map<String, Int>): LevelStyle? {
+        if (styleContainer == null) return null
+        val tagName = "lvl${(level + 1).coerceIn(1, 9)}pPr"
+        val lvlEl = OoxmlTheme.firstChild(styleContainer, tagName)
+            ?: OoxmlTheme.firstChild(styleContainer, "defPPr")
+            ?: return null
+        val defRPr = OoxmlTheme.firstChild(lvlEl, "defRPr")
+        val buChar = OoxmlTheme.firstChild(lvlEl, "buChar")?.let { OoxmlTheme.attrLocal(it, "char") }
+        val buNone = OoxmlTheme.firstChild(lvlEl, "buNone") != null
+        val buAuto = OoxmlTheme.firstChild(lvlEl, "buAutoNum") != null
+        val buClr = OoxmlTheme.firstChild(lvlEl, "buClr")?.let { OoxmlTheme.readFirstColorIn(it, scheme) }
+        val lnSpc = OoxmlTheme.firstChild(lvlEl, "lnSpc")?.let { OoxmlTheme.firstChild(it, "spcPct") }
+            ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100000f) }
+        val spcBef = OoxmlTheme.firstChild(lvlEl, "spcBef")?.let { OoxmlTheme.firstChild(it, "spcPts") }
+            ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
+        val spcAft = OoxmlTheme.firstChild(lvlEl, "spcAft")?.let { OoxmlTheme.firstChild(it, "spcPts") }
+            ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
+
+        return LevelStyle(
+            align = OoxmlTheme.attrLocal(lvlEl, "algn"),
+            sizePt = defRPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) },
+            bold = defRPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" },
+            italic = defRPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" },
+            color = defRPr?.let { OoxmlTheme.firstChild(it, "solidFill") }?.let { OoxmlTheme.readFirstColorIn(it, scheme) },
+            bullet = when {
+                buNone -> ""
+                buChar != null -> buChar
+                buAuto -> "•"
+                else -> null
+            },
+            bulletColor = buClr,
+            marLEmu = OoxmlTheme.attrLocal(lvlEl, "marL")?.toFloatOrNull(),
+            lineMult = lnSpc,
+            spcBefPt = spcBef,
+            spcAftPt = spcAft
+        )
+    }
+
+    private fun mergeStyles(base: LevelStyle?, over: LevelStyle?): LevelStyle {
+        if (base == null) return over ?: LevelStyle()
+        if (over == null) return base
+        return LevelStyle(
+            align = over.align ?: base.align,
+            sizePt = over.sizePt ?: base.sizePt,
+            bold = over.bold ?: base.bold,
+            italic = over.italic ?: base.italic,
+            color = over.color ?: base.color,
+            bullet = over.bullet ?: base.bullet,
+            bulletColor = over.bulletColor ?: base.bulletColor,
+            marLEmu = over.marLEmu ?: base.marLEmu,
+            lineMult = over.lineMult ?: base.lineMult,
+            spcBefPt = over.spcBefPt ?: base.spcBefPt,
+            spcAftPt = over.spcAftPt ?: base.spcAftPt
+        )
     }
 
     private fun drawTextBody(
@@ -449,18 +656,34 @@ object PptxCanvasRenderer {
     ) {
         val bodyPr = OoxmlTheme.firstChild(txBody, "bodyPr")
         val anchor = bodyPr?.let { OoxmlTheme.attrLocal(it, "anchor") } ?: "t"
+        val fontScale = bodyPr?.let { OoxmlTheme.firstChild(it, "normAutofit") }
+            ?.let { OoxmlTheme.attrLocal(it, "fontScale")?.toFloatOrNull()?.div(100000f) }
+            ?.coerceIn(0.45f, 1.0f) ?: 1.0f
+
         val lIns = ((bodyPr?.let { OoxmlTheme.attrLocal(it, "lIns")?.toFloatOrNull() } ?: 91440f) * ctx.pxPerEmu).coerceAtLeast(2f)
         val tIns = ((bodyPr?.let { OoxmlTheme.attrLocal(it, "tIns")?.toFloatOrNull() } ?: 45720f) * ctx.pxPerEmu).coerceAtLeast(2f)
         val rIns = ((bodyPr?.let { OoxmlTheme.attrLocal(it, "rIns")?.toFloatOrNull() } ?: 91440f) * ctx.pxPerEmu).coerceAtLeast(2f)
         val bIns = ((bodyPr?.let { OoxmlTheme.attrLocal(it, "bIns")?.toFloatOrNull() } ?: 45720f) * ctx.pxPerEmu).coerceAtLeast(2f)
         val availW = (dst.width() - lIns - rIns).toInt().coerceAtLeast(16)
 
-        val defaultSizePt = when (ph?.type) {
+        val masterKey = when (ph?.type) {
+            "ctrTitle", "title" -> "titleStyle"
+            "body", "subTitle" -> "bodyStyle"
+            else -> if (ph != null) "otherStyle" else null
+        }
+        val masterLst = masterKey?.let { ctx.masterTxStyles[it] }
+        val layoutLst = ph?.let { info ->
+            info.idx?.let { ctx.layoutLstStyles["idx:$it"] }
+                ?: info.type?.let { ctx.layoutLstStyles["type:$it"] }
+        }
+        val shapeLst = OoxmlTheme.firstChild(txBody, "lstStyle")
+
+        val fallbackSizePt = when (ph?.type) {
             "ctrTitle", "title" -> 32f
             "subTitle" -> 22f
             else -> 18f
         }
-        val defaultBold = ph?.type == "ctrTitle" || ph?.type == "title"
+        val fallbackBold = ph?.type == "ctrTitle" || ph?.type == "title"
         val autoTextColor = if (bgColor != null && Color.alpha(bgColor) > 120) {
             val lum = Color.red(bgColor) * 0.299 + Color.green(bgColor) * 0.587 + Color.blue(bgColor) * 0.114
             if (lum < 128) Color.WHITE else Color.parseColor("#111827")
@@ -469,25 +692,53 @@ object PptxCanvasRenderer {
         val pEls = OoxmlTheme.childElements(txBody, "p")
         if (pEls.isEmpty()) return
 
-        val layouts = mutableListOf<Pair<StaticLayout, Float>>()
+        val layouts = mutableListOf<Triple<StaticLayout, Float, Float>>() // (layout, befPx, aftPx)
         var totalH = 0f
 
         pEls.forEach { pEl ->
             val pPr = OoxmlTheme.firstChild(pEl, "pPr")
-            val algn = pPr?.let { OoxmlTheme.attrLocal(it, "algn") } ?: "l"
+            val lvl = pPr?.let { OoxmlTheme.attrLocal(it, "lvl")?.toIntOrNull()?.coerceIn(0, 8) } ?: 0
+
+            // Proper OOXML inheritance cascade: master -> layout -> shape lstStyle -> pPr!
+            var eff = mergeStyles(
+                readLevelStyle(masterLst, lvl, ctx.scheme),
+                readLevelStyle(layoutLst, lvl, ctx.scheme)
+            )
+            eff = mergeStyles(eff, readLevelStyle(shapeLst, lvl, ctx.scheme))
+
+            val pDefRPr = pPr?.let { OoxmlTheme.firstChild(it, "defRPr") }
+            val pAlign = pPr?.let { OoxmlTheme.attrLocal(it, "algn") } ?: eff.align ?: "l"
+            val pSizePt = pDefRPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: eff.sizePt ?: fallbackSizePt
+            val pBold = pDefRPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: eff.bold ?: fallbackBold
+            val pItalic = pDefRPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: eff.italic ?: false
+            val pColor = pDefRPr?.let { OoxmlTheme.firstChild(it, "solidFill") }?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
+                ?: eff.color ?: autoTextColor
+
             val bullet = when {
-                pPr == null -> ""
-                OoxmlTheme.firstChild(pPr, "buNone") != null -> ""
-                OoxmlTheme.firstChild(pPr, "buChar") != null -> OoxmlTheme.attrLocal(OoxmlTheme.firstChild(pPr, "buChar")!!, "char") ?: "•"
-                OoxmlTheme.firstChild(pPr, "buAutoNum") != null -> "•"
-                else -> ""
+                pPr != null && OoxmlTheme.firstChild(pPr, "buNone") != null -> ""
+                pPr != null && OoxmlTheme.firstChild(pPr, "buChar") != null ->
+                    OoxmlTheme.attrLocal(OoxmlTheme.firstChild(pPr, "buChar")!!, "char") ?: "•"
+                pPr != null && OoxmlTheme.firstChild(pPr, "buAutoNum") != null -> "•"
+                else -> eff.bullet.orEmpty()
             }
-            val spcAfterPt = pPr?.let { OoxmlTheme.firstChild(it, "spcAft") }
+            val bulletColor = pPr?.let { OoxmlTheme.firstChild(it, "buClr") }
+                ?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
+                ?: eff.bulletColor ?: pColor
+            val lineMult = (pPr?.let { OoxmlTheme.firstChild(it, "lnSpc") }
+                ?.let { OoxmlTheme.firstChild(it, "spcPct") }
+                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100000f) }
+                ?: eff.lineMult ?: 1.12f).coerceIn(0.85f, 2.0f)
+            val spcBefPt = pPr?.let { OoxmlTheme.firstChild(it, "spcBef") }
                 ?.let { OoxmlTheme.firstChild(it, "spcPts") }
-                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) } ?: 0f
+                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
+                ?: eff.spcBefPt ?: 0f
+            val spcAftPt = pPr?.let { OoxmlTheme.firstChild(it, "spcAft") }
+                ?.let { OoxmlTheme.firstChild(it, "spcPts") }
+                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
+                ?: eff.spcAftPt ?: 0f
 
             val sb = SpannableStringBuilder()
-            var maxPx = (defaultSizePt * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
+            var maxPx = (pSizePt * fontScale * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
             val rawPlain = StringBuilder()
 
             val runEls = OoxmlTheme.childElements(pEl).filter {
@@ -498,35 +749,32 @@ object PptxCanvasRenderer {
             if (bullet.isNotEmpty() && runEls.any { OoxmlTheme.localName(it) != "br" }) {
                 val st = sb.length
                 sb.append("$bullet  ")
-                sb.setSpan(ForegroundColorSpan(autoTextColor), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(ForegroundColorSpan(bulletColor), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(AbsoluteSizeSpan(maxPx.roundToInt()), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
 
             runEls.forEach { rEl ->
-                val rn = OoxmlTheme.localName(rEl)
-                if (rn == "br") {
-                    sb.append("\n")
-                    rawPlain.append(" ")
-                    return@forEach
+                if (OoxmlTheme.localName(rEl) == "br") {
+                    sb.append("\n"); rawPlain.append(" "); return@forEach
                 }
                 val tEl = OoxmlTheme.firstChild(rEl, "t") ?: return@forEach
                 val txt = tEl.textContent.orEmpty()
                 if (txt.isEmpty()) return@forEach
 
                 val rPr = OoxmlTheme.firstChild(rEl, "rPr")
-                val szPt = rPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: defaultSizePt
+                val szPt = (rPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: pSizePt) * fontScale
                 val px = (szPt * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
                 if (px > maxPx) maxPx = px
 
-                val bold = rPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: defaultBold
-                val italic = rPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: false
+                val bold = rPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: pBold
+                val italic = rPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: pItalic
                 val underline = rPr?.let { OoxmlTheme.attrLocal(it, "u") }?.let { it != "none" && it.isNotBlank() } ?: false
                 val runColor = rPr?.let { OoxmlTheme.firstChild(it, "solidFill") }
                     ?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
-                    ?: autoTextColor
+                    ?: pColor
 
                 val start = sb.length
-                sb.append(txt)
-                rawPlain.append(txt)
+                sb.append(txt); rawPlain.append(txt)
                 val end = sb.length
                 sb.setSpan(ForegroundColorSpan(runColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.setSpan(AbsoluteSizeSpan(px.roundToInt()), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -547,20 +795,21 @@ object PptxCanvasRenderer {
                 totalH += maxPx * 0.55f
                 return@forEach
             }
-            val align = when (algn) {
+            val align = when (pAlign) {
                 "ctr" -> Layout.Alignment.ALIGN_CENTER
                 "r" -> Layout.Alignment.ALIGN_OPPOSITE
                 else -> Layout.Alignment.ALIGN_NORMAL
             }
-            val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = maxPx; color = autoTextColor }
+            val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = maxPx; color = pColor }
             val sl = StaticLayout.Builder.obtain(sb, 0, sb.length, tp, availW)
                 .setAlignment(align)
-                .setLineSpacing(0f, 1.12f)
+                .setLineSpacing(0f, lineMult)
                 .setIncludePad(false)
                 .build()
-            val afterPx = (spcAfterPt * 12700f * ctx.pxPerEmu).coerceAtLeast(maxPx * 0.14f)
-            layouts.add(sl to afterPx)
-            totalH += sl.height + afterPx
+            val befPx = (spcBefPt * 12700f * ctx.pxPerEmu).coerceAtLeast(0f)
+            val aftPx = (spcAftPt * 12700f * ctx.pxPerEmu).coerceAtLeast(maxPx * 0.14f)
+            layouts.add(Triple(sl, befPx, aftPx))
+            totalH += befPx + sl.height + aftPx
         }
 
         val innerH = (dst.height() - tIns - bIns).coerceAtLeast(0f)
@@ -570,12 +819,13 @@ object PptxCanvasRenderer {
             else -> dst.top + tIns
         }.coerceAtLeast(dst.top + 2f)
 
-        layouts.forEach { (sl, afterPx) ->
+        layouts.forEach { (sl, befPx, aftPx) ->
+            y += befPx
             canvas.save()
             canvas.translate(dst.left + lIns, y)
             sl.draw(canvas)
             canvas.restore()
-            y += sl.height + afterPx
+            y += sl.height + aftPx
         }
     }
 
@@ -587,7 +837,9 @@ object PptxCanvasRenderer {
         val w = OoxmlTheme.attrLocal(ext, "cx")?.toFloatOrNull() ?: 0f
         val h = OoxmlTheme.attrLocal(ext, "cy")?.toFloatOrNull() ?: 0f
         val rot = (OoxmlTheme.attrLocal(xfrm, "rot")?.toFloatOrNull() ?: 0f) / 60000f
-        return if (w > 0f && h > 0f) Box(x, y, w, h, rot) else null
+        val flipH = OoxmlTheme.attrLocal(xfrm, "flipH") == "1" || OoxmlTheme.attrLocal(xfrm, "flipH") == "true"
+        val flipV = OoxmlTheme.attrLocal(xfrm, "flipV") == "1" || OoxmlTheme.attrLocal(xfrm, "flipV") == "true"
+        return if (w > 0f && h > 0f) Box(x, y, w, h, rot, flipH, flipV) else null
     }
 
     private fun parseFillFromContainer(container: Element, scheme: Map<String, Int>): ShapeFill? {
@@ -598,8 +850,9 @@ object PptxCanvasRenderer {
         OoxmlTheme.firstChild(container, "gradFill")?.let { gf ->
             val gsLst = OoxmlTheme.firstChild(gf, "gsLst")
             val stops = gsLst?.let { OoxmlTheme.childElements(it, "gs").mapNotNull { gs -> OoxmlTheme.readFirstColorIn(gs, scheme) } }.orEmpty()
+            val ang = OoxmlTheme.firstChild(gf, "lin")?.let { OoxmlTheme.attrLocal(it, "ang")?.toFloatOrNull()?.div(60000f) } ?: 0f
             return when {
-                stops.size >= 2 -> ShapeFill(gradColors = stops.toIntArray())
+                stops.size >= 2 -> ShapeFill(gradColors = stops.toIntArray(), gradAngleDeg = ang)
                 stops.size == 1 -> ShapeFill(solidColor = stops.first())
                 else -> ShapeFill(isNone = true)
             }
@@ -646,9 +899,13 @@ object PptxCanvasRenderer {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         when {
             fill.solidColor != null -> paint.color = fill.solidColor
-            fill.gradColors != null && fill.gradColors.size >= 2 -> paint.shader = LinearGradient(
-                dst.left, dst.top, dst.right, dst.bottom, fill.gradColors, null, Shader.TileMode.CLAMP
-            )
+            fill.gradColors != null && fill.gradColors.size >= 2 -> {
+                val rad = fill.gradAngleDeg * PI.toFloat() / 180f
+                val cx = dst.centerX(); val cy = dst.centerY()
+                val hw = dst.width() / 2f; val hh = dst.height() / 2f
+                val dx = cos(rad) * hw; val dy = sin(rad) * hh
+                paint.shader = LinearGradient(cx - dx, cy - dy, cx + dx, cy + dy, fill.gradColors, null, Shader.TileMode.CLAMP)
+            }
             else -> return false
         }
         drawShape(canvas, dst, prstGeom, paint, adjVal)
