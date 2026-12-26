@@ -502,7 +502,12 @@ object MiniPythonRunner {
                 val trimmed = cleaned.trim()
                 if (trimmed.isEmpty()) null
                 else {
-                    val indent = cleaned.takeWhile { it == ' ' || it == '\t' }.sumOf { if (it == '\t') 4 else 1 }
+                    var indent = 0
+                    for (ch in cleaned) {
+                        if (ch == ' ') indent++
+                        else if (ch == '\t') indent += 4
+                        else break
+                    }
                     Line(indent, trimmed, idx + 1)
                 }
             }
@@ -624,7 +629,7 @@ object MiniPythonRunner {
             }
             "sum" -> {
                 val list = (pos[0] as List<*>)
-                val start = pos.getOrNull(1) ?: 0L
+                val start: Any? = pos.getOrNull(1) ?: 0L
                 return list.fold(start) { acc, v -> pyAdd(acc, v) }
             }
             "min" -> {
