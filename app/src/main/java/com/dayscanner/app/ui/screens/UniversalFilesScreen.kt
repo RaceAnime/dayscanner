@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
@@ -121,6 +122,7 @@ fun UniversalFilesScreen(
     onSaveText: (String, String) -> Unit,
     onShareText: (String) -> Unit,
     onOpenEbookLibrary: () -> Unit = {},
+    onOpenCodeStudio: () -> Unit = {},
     onSaveEditedText: (ParsedFilePreview, String) -> Unit = { _, _ -> },
     onSaveEditedSheets: (ParsedFilePreview, List<ParsedSheet>) -> Unit = { _, _ -> },
     onSaveEditedDocx: (ParsedFilePreview, List<Pair<String, Boolean>>) -> Unit = { _, _ -> },
@@ -231,7 +233,8 @@ fun UniversalFilesScreen(
                     onPickSvg = { openAnyLauncher.launch(arrayOf("image/svg+xml", "*/*")) },
                     onPickText = { openAnyLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
                     onPickPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
-                    onOpenEbooks = onOpenEbookLibrary
+                    onOpenEbooks = onOpenEbookLibrary,
+                    onOpenCodeStudio = onOpenCodeStudio
                 )
             } else {
                 FilePreviewContent(
@@ -264,7 +267,8 @@ private fun FileHubPickerView(
     onPickSvg: () -> Unit,
     onPickText: () -> Unit,
     onPickPdf: () -> Unit,
-    onOpenEbooks: () -> Unit = {}
+    onOpenEbooks: () -> Unit = {},
+    onOpenCodeStudio: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -440,6 +444,45 @@ private fun FileHubPickerView(
                     }
                     Text(
                         "Large books, HTML+JS, Paged/Scroll, highlights, underlines, bookmarks & 5 themes — offline.",
+                        fontSize = 11.sp,
+                        color = DayColors.InkMuted
+                    )
+                }
+            }
+        }
+
+        // Featured Code Studio card (Offline IDE & Runner)
+        GlassCard(
+            shape = RoundedCornerShape(22.dp),
+            strong = true,
+            elevation = 6.dp,
+            contentPadding = PaddingValues(14.dp),
+            onClick = onOpenCodeStudio,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(
+                            Brush.linearGradient(listOf(Color(0xFF0284C7), Color(0xFF7C3AED)))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Code, null, tint = Color.White, modifier = Modifier.size(25.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text("Code Studio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        FormatBadge("PY", Color(0xFF0284C7))
+                        FormatBadge("JS", Color(0xFFD97706))
+                        FormatBadge("SQL", Color(0xFF0D9488))
+                        FormatBadge("C/C++/JAVA", Color(0xFF7C3AED))
+                    }
+                    Text(
+                        "Offline code editor & runner for Python, JS, HTML, SQL, JSON + syntax editor for C, C++, Java, Kotlin & Shell.",
                         fontSize = 11.sp,
                         color = DayColors.InkMuted
                     )
