@@ -25,6 +25,10 @@ import com.dayscanner.app.data.ScanPage
 import com.dayscanner.app.data.SignatureAsset
 import com.dayscanner.app.data.SortOrder
 import com.dayscanner.app.engine.BgRemover
+import com.dayscanner.app.engine.EbookAnnotation
+import com.dayscanner.app.engine.EbookBookmark
+import com.dayscanner.app.engine.EbookMeta
+import com.dayscanner.app.engine.EbookRepository
 import com.dayscanner.app.engine.FileFormatKind
 import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.OcrEngine
@@ -37,6 +41,7 @@ import com.dayscanner.app.engine.PassportSheetOptions
 import com.dayscanner.app.engine.PassportSheetRenderer
 import com.dayscanner.app.engine.PdfEngine
 import com.dayscanner.app.engine.PrintHelper
+import com.dayscanner.app.engine.ReaderSettings
 import com.dayscanner.app.engine.UniversalFileEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,6 +68,8 @@ sealed class AppRoute {
     ) : AppRoute()
     data object PassportStudio : AppRoute()
     data object FileHub : AppRoute()
+    data object EbookLibrary : AppRoute()
+    data class EbookReader(val bookId: String) : AppRoute()
     data object Settings : AppRoute()
 }
 
@@ -78,11 +85,15 @@ data class MainUiState(
     val ocrResult: String = "",
     val storageBytes: Long = 0L,
     val filePreview: ParsedFilePreview? = null,
-    val fileError: String? = null
+    val fileError: String? = null,
+    val ebooks: List<EbookMeta> = emptyList(),
+    val readerSettings: ReaderSettings = ReaderSettings(),
+    val ebookError: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val repo = DocumentRepository(application)
+    val ebookRepo = EbookRepository(application)
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -110,12 +121,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val settings = repo.loadSettings()
             val sigs = repo.loadSignatures()
             val bytes = repo.estimateTotalStorageBytes(docs)
+            val books = ebookRepo.loadLibrary()
+            val readerPrefs = ebookRepo.loadReaderSettings()
             _state.update {
                 it.copy(
                     documents = docs,
                     settings = settings,
                     signatures = sigs,
-                    storageBytes = bytes
+                    storageBytes = bytes,
+                    ebooks = books,
+                    readerSettings = readerPrefs
                 )
             }
         }
@@ -1527,6 +1542,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             importPdfAsDocument(uri)
             return
         }
+        val lowerMime = mime.orEmpty().lowercase()
+        if (ext in listOf("epub", "mobi", "prc", "azw") ||
+            lowerMime.contains("epub") || lowerMime.contains("mobipocket") || lowerMime.contains("amazon.ebook")
+        ) {
+            importEbook(uri)
+            return
+        }
         // Regular raster image picked in File Hub -> import directly as a scan page!
         if ((mime.orEmpty().startsWith("image/") && mime != "image/svg+xml") ||
             ext in listOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
@@ -1752,5 +1774,172 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         saveTextToDownloads(doc.title, text)
+    }
+
+    // ---------------------------------------------------------------------
+    // Offline eBook Reader & Library (EPUB 2/3, MOBI/PRC/AZW)
+    // ---------------------------------------------------------------------
+    fun importEbook(uri: Uri) {
+        val ctx = appContext()
+        val displayName = UniversalFileEngine.queryDisplayName(ctx, uri)
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Opening eBook…", ebookError = null) }
+            val res = withContext(Dispatchers.IO) {
+                runCatching { ebookRepo.importFromUri(ctx, uri, displayName) }
+            }
+            res.onSuccess { book ->
+                val updated = listOf(book) + _state.value.ebooks
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        ebooks = updated,
+                        ebookError = null,
+                        route = AppRoute.EbookReader(book.id)
+                    )
+                }
+                withContext(Dispatchers.IO) { ebookRepo.saveLibrary(updated) }
+                toast("Loaded \"${book.title}\" (${book.chapters.size} chapters)")
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Could not open ebook file"
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        ebookError = msg,
+                        route = AppRoute.EbookLibrary
+                    )
+                }
+                toast(msg)
+            }
+        }
+    }
+
+    fun openEbook(bookId: String) {
+        val now = System.currentTimeMillis()
+        val updated = _state.value.ebooks.map {
+            if (it.id == bookId) it.copy(lastOpenedAt = now) else it
+        }
+        _state.update { it.copy(ebooks = updated, ebookError = null, route = AppRoute.EbookReader(bookId)) }
+        viewModelScope.launch(Dispatchers.IO) { ebookRepo.saveLibrary(updated) }
+    }
+
+    fun deleteEbook(bookId: String) {
+        val target = _state.value.ebooks.firstOrNull { it.id == bookId } ?: return
+        val updated = _state.value.ebooks.filterNot { it.id == bookId }
+        _state.update { it.copy(ebooks = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            ebookRepo.deleteBookFiles(target)
+            ebookRepo.saveLibrary(updated)
+        }
+        toast("Removed \"${target.title}\"")
+    }
+
+    fun updateReaderSettings(newSettings: ReaderSettings) {
+        _state.update { it.copy(readerSettings = newSettings) }
+        viewModelScope.launch(Dispatchers.IO) {
+            ebookRepo.saveReaderSettings(newSettings)
+        }
+    }
+
+    private fun mutateBook(bookId: String, transform: (EbookMeta) -> EbookMeta) {
+        val updated = _state.value.ebooks.map { if (it.id == bookId) transform(it) else it }
+        _state.update { it.copy(ebooks = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            ebookRepo.saveLibrary(updated)
+        }
+    }
+
+    fun updateBookProgress(bookId: String, chapterIdx: Int, scrollFraction: Float) {
+        mutateBook(bookId) {
+            it.copy(
+                lastChapterIdx = chapterIdx.coerceIn(0, (it.chapters.size - 1).coerceAtLeast(0)),
+                lastScrollFraction = scrollFraction.coerceIn(0f, 1f),
+                lastOpenedAt = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun addBookmark(bookId: String, chapterIdx: Int, chapterTitle: String, scrollFraction: Float, snippet: String) {
+        val bm = EbookBookmark(
+            chapterIdx = chapterIdx,
+            chapterTitle = chapterTitle,
+            scrollFraction = scrollFraction.coerceIn(0f, 1f),
+            snippet = snippet
+        )
+        mutateBook(bookId) { book ->
+            val exists = book.bookmarks.firstOrNull {
+                it.chapterIdx == chapterIdx && kotlin.math.abs(it.scrollFraction - scrollFraction) < 0.08f
+            }
+            if (exists != null) {
+                toast("Bookmark removed")
+                book.copy(bookmarks = book.bookmarks.filterNot { it.id == exists.id })
+            } else {
+                toast("Bookmarked $chapterTitle")
+                book.copy(bookmarks = book.bookmarks + bm)
+            }
+        }
+    }
+
+    fun deleteBookmark(bookId: String, bookmarkId: String) {
+        mutateBook(bookId) { it.copy(bookmarks = it.bookmarks.filterNot { bm -> bm.id == bookmarkId }) }
+    }
+
+    fun addAnnotation(
+        bookId: String,
+        chapterIdx: Int,
+        chapterTitle: String,
+        selectedText: String,
+        colorHex: String,
+        style: String,
+        note: String
+    ) {
+        val clean = selectedText.trim()
+        if (clean.isEmpty()) return
+        val ann = EbookAnnotation(
+            chapterIdx = chapterIdx,
+            chapterTitle = chapterTitle,
+            selectedText = clean,
+            colorHex = colorHex,
+            style = style,
+            note = note
+        )
+        mutateBook(bookId) { it.copy(annotations = it.annotations + ann) }
+    }
+
+    fun deleteAnnotation(bookId: String, annotationId: String) {
+        mutateBook(bookId) { it.copy(annotations = it.annotations.filterNot { a -> a.id == annotationId }) }
+    }
+
+    fun exportBookNotes(bookId: String) {
+        val book = _state.value.ebooks.firstOrNull { it.id == bookId } ?: return
+        if (book.annotations.isEmpty() && book.bookmarks.isEmpty()) {
+            toast("No highlights or bookmarks yet")
+            return
+        }
+        val sb = StringBuilder()
+        sb.append(book.title).append(" — ").append(book.author).append("\n")
+        sb.append("=".repeat(42)).append("\n\n")
+        if (book.annotations.isNotEmpty()) {
+            sb.append("HIGHLIGHTS & UNDERLINES (${book.annotations.size})\n")
+            sb.append("-".repeat(32)).append("\n")
+            book.annotations.forEach { a ->
+                sb.append("[").append(a.chapterTitle).append(" · ").append(a.style).append("]\n")
+                sb.append("\"").append(a.selectedText).append("\"\n")
+                if (a.note.isNotBlank()) sb.append("Note: ").append(a.note).append("\n")
+                sb.append("\n")
+            }
+        }
+        if (book.bookmarks.isNotEmpty()) {
+            sb.append("BOOKMARKS (${book.bookmarks.size})\n")
+            sb.append("-".repeat(32)).append("\n")
+            book.bookmarks.forEach { bm ->
+                sb.append("• ").append(bm.chapterTitle)
+                    .append(" (").append((bm.scrollFraction * 100).toInt()).append("%)\n")
+            }
+        }
+        val text = sb.toString()
+        saveTextToDownloads("${book.title}_notes", text)
+        sharePlainText(text)
     }
 }

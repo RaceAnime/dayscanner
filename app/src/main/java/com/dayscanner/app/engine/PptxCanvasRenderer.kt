@@ -389,7 +389,8 @@ object PptxCanvasRenderer {
             if (txBody != null) {
                 canvas.save()
                 if (box.rotDeg != 0f) canvas.rotate(box.rotDeg, dst.centerX(), dst.centerY())
-                drawTextBody(canvas, ctx, txBody, dst, ph, styleFontColor, fill?.solidColor)
+                val effectiveBg = fill?.solidColor ?: fill?.gradColors?.firstOrNull()
+                drawTextBody(canvas, ctx, txBody, dst, ph, styleFontColor, effectiveBg)
                 canvas.restore()
             }
         }
@@ -645,6 +646,13 @@ object PptxCanvasRenderer {
         )
     }
 
+    private fun colorDistance(c1: Int, c2: Int): Int {
+        val dr = Color.red(c1) - Color.red(c2)
+        val dg = Color.green(c1) - Color.green(c2)
+        val db = Color.blue(c1) - Color.blue(c2)
+        return kotlin.math.sqrt((dr * dr + dg * dg + db * db).toDouble()).toInt()
+    }
+
     private fun drawTextBody(
         canvas: Canvas,
         ctx: RenderCtx,
@@ -656,7 +664,7 @@ object PptxCanvasRenderer {
     ) {
         val bodyPr = OoxmlTheme.firstChild(txBody, "bodyPr")
         val anchor = bodyPr?.let { OoxmlTheme.attrLocal(it, "anchor") } ?: "t"
-        val fontScale = bodyPr?.let { OoxmlTheme.firstChild(it, "normAutofit") }
+        val baseFontScale = bodyPr?.let { OoxmlTheme.firstChild(it, "normAutofit") }
             ?.let { OoxmlTheme.attrLocal(it, "fontScale")?.toFloatOrNull()?.div(100000f) }
             ?.coerceIn(0.45f, 1.0f) ?: 1.0f
 
@@ -665,6 +673,7 @@ object PptxCanvasRenderer {
         val rIns = ((bodyPr?.let { OoxmlTheme.attrLocal(it, "rIns")?.toFloatOrNull() } ?: 91440f) * ctx.pxPerEmu).coerceAtLeast(2f)
         val bIns = ((bodyPr?.let { OoxmlTheme.attrLocal(it, "bIns")?.toFloatOrNull() } ?: 45720f) * ctx.pxPerEmu).coerceAtLeast(2f)
         val availW = (dst.width() - lIns - rIns).toInt().coerceAtLeast(16)
+        val innerH = (dst.height() - tIns - bIns).coerceAtLeast(16f)
 
         val masterKey = when (ph?.type) {
             "ctrTitle", "title" -> "titleStyle"
@@ -684,135 +693,170 @@ object PptxCanvasRenderer {
             else -> 18f
         }
         val fallbackBold = ph?.type == "ctrTitle" || ph?.type == "title"
-        val autoTextColor = if (bgColor != null && Color.alpha(bgColor) > 120) {
-            val lum = Color.red(bgColor) * 0.299 + Color.green(bgColor) * 0.587 + Color.blue(bgColor) * 0.114
-            if (lum < 128) Color.WHITE else Color.parseColor("#111827")
-        } else styleFontColor ?: Color.parseColor("#111827")
+        val hasSolidBg = bgColor != null && Color.alpha(bgColor) > 130
+        val autoTextColor = if (hasSolidBg) {
+            val lum = Color.red(bgColor!!) * 0.299 + Color.green(bgColor) * 0.587 + Color.blue(bgColor) * 0.114
+            if (lum < 135) Color.WHITE else Color.parseColor("#111827")
+        } else styleFontColor?.takeIf { Color.alpha(it) >= 60 } ?: Color.parseColor("#111827")
 
         val pEls = OoxmlTheme.childElements(txBody, "p")
         if (pEls.isEmpty()) return
 
-        val layouts = mutableListOf<Triple<StaticLayout, Float, Float>>() // (layout, befPx, aftPx)
-        var totalH = 0f
+        fun buildLayouts(scale: Float, recordText: Boolean): Pair<List<Triple<StaticLayout, Float, Float>>, Float> {
+            val out = mutableListOf<Triple<StaticLayout, Float, Float>>()
+            var sumH = 0f
 
-        pEls.forEach { pEl ->
-            val pPr = OoxmlTheme.firstChild(pEl, "pPr")
-            val lvl = pPr?.let { OoxmlTheme.attrLocal(it, "lvl")?.toIntOrNull()?.coerceIn(0, 8) } ?: 0
+            pEls.forEach { pEl ->
+                val pPr = OoxmlTheme.firstChild(pEl, "pPr")
+                val lvl = pPr?.let { OoxmlTheme.attrLocal(it, "lvl")?.toIntOrNull()?.coerceIn(0, 8) } ?: 0
 
-            // Proper OOXML inheritance cascade: master -> layout -> shape lstStyle -> pPr!
-            var eff = mergeStyles(
-                readLevelStyle(masterLst, lvl, ctx.scheme),
-                readLevelStyle(layoutLst, lvl, ctx.scheme)
-            )
-            eff = mergeStyles(eff, readLevelStyle(shapeLst, lvl, ctx.scheme))
+                var eff = mergeStyles(
+                    readLevelStyle(masterLst, lvl, ctx.scheme),
+                    readLevelStyle(layoutLst, lvl, ctx.scheme)
+                )
+                eff = mergeStyles(eff, readLevelStyle(shapeLst, lvl, ctx.scheme))
 
-            val pDefRPr = pPr?.let { OoxmlTheme.firstChild(it, "defRPr") }
-            val pAlign = pPr?.let { OoxmlTheme.attrLocal(it, "algn") } ?: eff.align ?: "l"
-            val pSizePt = pDefRPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: eff.sizePt ?: fallbackSizePt
-            val pBold = pDefRPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: eff.bold ?: fallbackBold
-            val pItalic = pDefRPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: eff.italic ?: false
-            val pColor = pDefRPr?.let { OoxmlTheme.firstChild(it, "solidFill") }?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
-                ?: eff.color ?: autoTextColor
-
-            val bullet = when {
-                pPr != null && OoxmlTheme.firstChild(pPr, "buNone") != null -> ""
-                pPr != null && OoxmlTheme.firstChild(pPr, "buChar") != null ->
-                    OoxmlTheme.attrLocal(OoxmlTheme.firstChild(pPr, "buChar")!!, "char") ?: "•"
-                pPr != null && OoxmlTheme.firstChild(pPr, "buAutoNum") != null -> "•"
-                else -> eff.bullet.orEmpty()
-            }
-            val bulletColor = pPr?.let { OoxmlTheme.firstChild(it, "buClr") }
-                ?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
-                ?: eff.bulletColor ?: pColor
-            val lineMult = (pPr?.let { OoxmlTheme.firstChild(it, "lnSpc") }
-                ?.let { OoxmlTheme.firstChild(it, "spcPct") }
-                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100000f) }
-                ?: eff.lineMult ?: 1.12f).coerceIn(0.85f, 2.0f)
-            val spcBefPt = pPr?.let { OoxmlTheme.firstChild(it, "spcBef") }
-                ?.let { OoxmlTheme.firstChild(it, "spcPts") }
-                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
-                ?: eff.spcBefPt ?: 0f
-            val spcAftPt = pPr?.let { OoxmlTheme.firstChild(it, "spcAft") }
-                ?.let { OoxmlTheme.firstChild(it, "spcPts") }
-                ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
-                ?: eff.spcAftPt ?: 0f
-
-            val sb = SpannableStringBuilder()
-            var maxPx = (pSizePt * fontScale * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
-            val rawPlain = StringBuilder()
-
-            val runEls = OoxmlTheme.childElements(pEl).filter {
-                val n = OoxmlTheme.localName(it)
-                n == "r" || n == "fld" || n == "br"
-            }
-
-            if (bullet.isNotEmpty() && runEls.any { OoxmlTheme.localName(it) != "br" }) {
-                val st = sb.length
-                sb.append("$bullet  ")
-                sb.setSpan(ForegroundColorSpan(bulletColor), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(AbsoluteSizeSpan(maxPx.roundToInt()), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
-
-            runEls.forEach { rEl ->
-                if (OoxmlTheme.localName(rEl) == "br") {
-                    sb.append("\n"); rawPlain.append(" "); return@forEach
+                val pDefRPr = pPr?.let { OoxmlTheme.firstChild(it, "defRPr") }
+                val pAlign = pPr?.let { OoxmlTheme.attrLocal(it, "algn") } ?: eff.align ?: "l"
+                val pSizePt = pDefRPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: eff.sizePt ?: fallbackSizePt
+                val pBold = pDefRPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: eff.bold ?: fallbackBold
+                val pItalic = pDefRPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: eff.italic ?: false
+                var pColor = pDefRPr?.let { OoxmlTheme.firstChild(it, "solidFill") }?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
+                    ?: eff.color ?: autoTextColor
+                if (Color.alpha(pColor) < 50 || (hasSolidBg && colorDistance(pColor, bgColor!!) < 42)) {
+                    pColor = autoTextColor
                 }
-                val tEl = OoxmlTheme.firstChild(rEl, "t") ?: return@forEach
-                val txt = tEl.textContent.orEmpty()
-                if (txt.isEmpty()) return@forEach
 
-                val rPr = OoxmlTheme.firstChild(rEl, "rPr")
-                val szPt = (rPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: pSizePt) * fontScale
-                val px = (szPt * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
-                if (px > maxPx) maxPx = px
-
-                val bold = rPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: pBold
-                val italic = rPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: pItalic
-                val underline = rPr?.let { OoxmlTheme.attrLocal(it, "u") }?.let { it != "none" && it.isNotBlank() } ?: false
-                val runColor = rPr?.let { OoxmlTheme.firstChild(it, "solidFill") }
+                val bullet = when {
+                    pPr != null && OoxmlTheme.firstChild(pPr, "buNone") != null -> ""
+                    pPr != null && OoxmlTheme.firstChild(pPr, "buChar") != null ->
+                        OoxmlTheme.attrLocal(OoxmlTheme.firstChild(pPr, "buChar")!!, "char") ?: "•"
+                    pPr != null && OoxmlTheme.firstChild(pPr, "buAutoNum") != null -> "•"
+                    else -> eff.bullet.orEmpty()
+                }
+                var bulletColor = pPr?.let { OoxmlTheme.firstChild(it, "buClr") }
                     ?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
-                    ?: pColor
-
-                val start = sb.length
-                sb.append(txt); rawPlain.append(txt)
-                val end = sb.length
-                sb.setSpan(ForegroundColorSpan(runColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(AbsoluteSizeSpan(px.roundToInt()), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                val styleFlag = when {
-                    bold && italic -> Typeface.BOLD_ITALIC
-                    bold -> Typeface.BOLD
-                    italic -> Typeface.ITALIC
-                    else -> Typeface.NORMAL
+                    ?.takeIf { Color.alpha(it) >= 50 }
+                    ?: eff.bulletColor ?: pColor
+                if (Color.alpha(bulletColor) < 50 || (hasSolidBg && colorDistance(bulletColor, bgColor!!) < 42)) {
+                    bulletColor = autoTextColor
                 }
-                if (styleFlag != Typeface.NORMAL) sb.setSpan(StyleSpan(styleFlag), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                if (underline) sb.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
+                val lineMult = (pPr?.let { OoxmlTheme.firstChild(it, "lnSpc") }
+                    ?.let { OoxmlTheme.firstChild(it, "spcPct") }
+                    ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100000f) }
+                    ?: eff.lineMult ?: 1.12f).coerceIn(0.85f, 1.85f)
+                val spcBefPt = pPr?.let { OoxmlTheme.firstChild(it, "spcBef") }
+                    ?.let { OoxmlTheme.firstChild(it, "spcPts") }
+                    ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
+                    ?: eff.spcBefPt ?: 0f
+                val spcAftPt = pPr?.let { OoxmlTheme.firstChild(it, "spcAft") }
+                    ?.let { OoxmlTheme.firstChild(it, "spcPts") }
+                    ?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(100f) }
+                    ?: eff.spcAftPt ?: 0f
 
-            val cleanPlain = rawPlain.toString().trim()
-            if (cleanPlain.isNotEmpty()) ctx.collectedText.add(cleanPlain)
+                val sb = SpannableStringBuilder()
+                var maxPx = (pSizePt * scale * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
+                val rawPlain = StringBuilder()
 
-            if (sb.isEmpty()) {
-                totalH += maxPx * 0.55f
-                return@forEach
+                val runEls = OoxmlTheme.childElements(pEl).filter {
+                    val n = OoxmlTheme.localName(it)
+                    n == "r" || n == "fld" || n == "br"
+                }
+
+                if (bullet.isNotEmpty() && runEls.any { OoxmlTheme.localName(it) != "br" }) {
+                    val st = sb.length
+                    sb.append("$bullet  ")
+                    sb.setSpan(ForegroundColorSpan(bulletColor), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(AbsoluteSizeSpan(maxPx.roundToInt()), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+
+                runEls.forEach { rEl ->
+                    if (OoxmlTheme.localName(rEl) == "br") {
+                        sb.append("\n"); rawPlain.append(" "); return@forEach
+                    }
+                    val tEl = OoxmlTheme.firstChild(rEl, "t") ?: return@forEach
+                    val txt = tEl.textContent.orEmpty()
+                    if (txt.isEmpty()) return@forEach
+
+                    val rPr = OoxmlTheme.firstChild(rEl, "rPr")
+                    val szPt = (rPr?.let { OoxmlTheme.attrLocal(it, "sz")?.toFloatOrNull()?.div(100f) } ?: pSizePt) * scale
+                    val px = (szPt * 12700f * ctx.pxPerEmu).coerceIn(10f, 160f)
+                    if (px > maxPx) maxPx = px
+
+                    val bold = rPr?.let { OoxmlTheme.attrLocal(it, "b") }?.let { it == "1" || it == "true" } ?: pBold
+                    val italic = rPr?.let { OoxmlTheme.attrLocal(it, "i") }?.let { it == "1" || it == "true" } ?: pItalic
+                    val underline = rPr?.let { OoxmlTheme.attrLocal(it, "u") }?.let { it != "none" && it.isNotBlank() } ?: false
+                    var runColor = rPr?.let { OoxmlTheme.firstChild(it, "solidFill") }
+                        ?.let { OoxmlTheme.readFirstColorIn(it, ctx.scheme) }
+                        ?: pColor
+                    // Guarantee visible text: never transparent, never identical to box fill!
+                    if (Color.alpha(runColor) < 50 || (hasSolidBg && colorDistance(runColor, bgColor!!) < 42)) {
+                        runColor = autoTextColor
+                    }
+
+                    val start = sb.length
+                    sb.append(txt); rawPlain.append(txt)
+                    val end = sb.length
+                    sb.setSpan(ForegroundColorSpan(runColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(AbsoluteSizeSpan(px.roundToInt()), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    val styleFlag = when {
+                        bold && italic -> Typeface.BOLD_ITALIC
+                        bold -> Typeface.BOLD
+                        italic -> Typeface.ITALIC
+                        else -> Typeface.NORMAL
+                    }
+                    if (styleFlag != Typeface.NORMAL) sb.setSpan(StyleSpan(styleFlag), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (underline) sb.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+
+                // Fallback: if paragraph had nested <a:t> outside direct r/fld tags, render it!
+                if (sb.isEmpty()) {
+                    val stray = OoxmlTheme.firstDescendant(pEl, "t")?.textContent?.trim().orEmpty()
+                    if (stray.isNotEmpty()) {
+                        sb.append(stray); rawPlain.append(stray)
+                        sb.setSpan(ForegroundColorSpan(autoTextColor), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        sb.setSpan(AbsoluteSizeSpan(maxPx.roundToInt()), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+
+                if (recordText) {
+                    val cleanPlain = rawPlain.toString().trim()
+                    if (cleanPlain.isNotEmpty()) ctx.collectedText.add(cleanPlain)
+                }
+
+                if (sb.isEmpty()) {
+                    sumH += maxPx * 0.45f
+                    return@forEach
+                }
+                val align = when (pAlign) {
+                    "ctr" -> Layout.Alignment.ALIGN_CENTER
+                    "r" -> Layout.Alignment.ALIGN_OPPOSITE
+                    else -> Layout.Alignment.ALIGN_NORMAL
+                }
+                val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = maxPx; color = pColor }
+                val sl = StaticLayout.Builder.obtain(sb, 0, sb.length, tp, availW)
+                    .setAlignment(align)
+                    .setLineSpacing(0f, lineMult)
+                    .setIncludePad(false)
+                    .build()
+                val befPx = (spcBefPt * scale * 12700f * ctx.pxPerEmu).coerceAtLeast(0f)
+                val aftPx = (spcAftPt * scale * 12700f * ctx.pxPerEmu).coerceAtLeast(maxPx * 0.12f)
+                out.add(Triple(sl, befPx, aftPx))
+                sumH += befPx + sl.height + aftPx
             }
-            val align = when (pAlign) {
-                "ctr" -> Layout.Alignment.ALIGN_CENTER
-                "r" -> Layout.Alignment.ALIGN_OPPOSITE
-                else -> Layout.Alignment.ALIGN_NORMAL
-            }
-            val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = maxPx; color = pColor }
-            val sl = StaticLayout.Builder.obtain(sb, 0, sb.length, tp, availW)
-                .setAlignment(align)
-                .setLineSpacing(0f, lineMult)
-                .setIncludePad(false)
-                .build()
-            val befPx = (spcBefPt * 12700f * ctx.pxPerEmu).coerceAtLeast(0f)
-            val aftPx = (spcAftPt * 12700f * ctx.pxPerEmu).coerceAtLeast(maxPx * 0.14f)
-            layouts.add(Triple(sl, befPx, aftPx))
-            totalH += befPx + sl.height + aftPx
+            return out to sumH
         }
 
-        val innerH = (dst.height() - tIns - bIns).coerceAtLeast(0f)
+        // Auto-shrink smoothly so titles & pill text NEVER clip off the bottom edge!
+        var scale = baseFontScale
+        var (layouts, totalH) = buildLayouts(scale, recordText = true)
+        while (totalH > innerH * 1.05f && scale > 0.50f) {
+            scale = (scale * 0.88f).coerceAtLeast(0.50f)
+            val attempt = buildLayouts(scale, recordText = false)
+            layouts = attempt.first
+            totalH = attempt.second
+        }
+
         var y = when (anchor) {
             "ctr" -> dst.top + tIns + (innerH - totalH) / 2f
             "b" -> dst.bottom - bIns - totalH

@@ -82,6 +82,8 @@ import com.dayscanner.app.ui.components.GlassBackdrop
 import com.dayscanner.app.ui.components.GlassCard
 import com.dayscanner.app.ui.components.bouncyClickable
 import com.dayscanner.app.ui.screens.DocumentDetailScreen
+import com.dayscanner.app.ui.screens.EbookLibraryScreen
+import com.dayscanner.app.ui.screens.EbookReaderScreen
 import com.dayscanner.app.ui.screens.ExportPdfDialog
 import com.dayscanner.app.ui.screens.HomeScreen
 import com.dayscanner.app.ui.screens.IdCardCollageScreen
@@ -139,6 +141,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     type == "application/pdf" -> vm.importPdfAsDocument(uri)
                     type == "image/svg+xml" -> vm.openUniversalFile(uri)
+                    type.contains("epub") || type.contains("mobipocket") || type.contains("amazon.ebook") -> vm.importEbook(uri)
                     type.startsWith("image/") -> vm.importImageUris(listOf(uri))
                     else -> vm.openUniversalFile(uri)
                 }
@@ -154,6 +157,7 @@ class MainActivity : ComponentActivity() {
                     when {
                         type.startsWith("application/pdf") -> vm.importPdfAsDocument(uri)
                         type == "image/svg+xml" -> vm.openUniversalFile(uri)
+                        type.contains("epub") || type.contains("mobipocket") || type.contains("amazon.ebook") -> vm.importEbook(uri)
                         type.startsWith("image/") -> vm.importImageUris(listOf(uri))
                         else -> vm.openUniversalFile(uri)
                     }
@@ -253,6 +257,8 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                 if (state.filePreview != null) vm.clearFilePreview()
                 else vm.navigate(AppRoute.Home)
             }
+            is AppRoute.EbookReader -> vm.navigate(AppRoute.EbookLibrary)
+            is AppRoute.EbookLibrary -> vm.navigate(AppRoute.Home)
             is AppRoute.Signature -> {
                 if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
                 else vm.navigate(AppRoute.Home)
@@ -494,8 +500,43 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onExportSvgPng = vm::exportSvgPng,
                         onExportSheetCsv = vm::exportSheetAsCsv,
                         onSaveText = vm::saveTextToDownloads,
-                        onShareText = vm::sharePlainText
+                        onShareText = vm::sharePlainText,
+                        onOpenEbookLibrary = { vm.navigate(AppRoute.EbookLibrary) }
                     )
+                }
+                is AppRoute.EbookLibrary -> {
+                    EbookLibraryScreen(
+                        books = state.ebooks,
+                        errorMessage = state.ebookError,
+                        onBack = { vm.navigate(AppRoute.Home) },
+                        onImportBook = vm::importEbook,
+                        onOpenBook = vm::openEbook,
+                        onExportNotes = vm::exportBookNotes,
+                        onDeleteBook = vm::deleteEbook
+                    )
+                }
+                is AppRoute.EbookReader -> {
+                    val book = state.ebooks.firstOrNull { it.id == r.bookId }
+                    if (book != null) {
+                        EbookReaderScreen(
+                            book = book,
+                            settings = state.readerSettings,
+                            onBack = { vm.navigate(AppRoute.EbookLibrary) },
+                            onUpdateSettings = vm::updateReaderSettings,
+                            onUpdateProgress = { ch, frac -> vm.updateBookProgress(book.id, ch, frac) },
+                            onAddBookmark = { ch, title, frac, snip ->
+                                vm.addBookmark(book.id, ch, title, frac, snip)
+                            },
+                            onDeleteBookmark = { bmId -> vm.deleteBookmark(book.id, bmId) },
+                            onAddAnnotation = { ch, title, txt, col, style, note ->
+                                vm.addAnnotation(book.id, ch, title, txt, col, style, note)
+                            },
+                            onDeleteAnnotation = { annId -> vm.deleteAnnotation(book.id, annId) },
+                            onExportNotes = { vm.exportBookNotes(book.id) }
+                        )
+                    } else {
+                        vm.navigate(AppRoute.EbookLibrary)
+                    }
                 }
                 is AppRoute.Settings -> {
                     SettingsScreen(

@@ -373,6 +373,8 @@ fun HomeScreen(
                         FormatBadge("SVG", Color(0xFF0D9488))
                         FormatBadge("CSV", Color(0xFF10B981))
                         FormatBadge("TXT", Color(0xFF4F46E5))
+                        FormatBadge("EPUB", Color(0xFF0D9488))
+                        FormatBadge("MOBI", Color(0xFF4F46E5))
                     }
                 }
                 Spacer(Modifier.width(6.dp))

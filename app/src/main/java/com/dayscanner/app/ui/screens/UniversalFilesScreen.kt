@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -109,7 +110,8 @@ fun UniversalFilesScreen(
     onExportSvgPng: (ParsedFilePreview, Boolean) -> Unit,
     onExportSheetCsv: (ParsedSheet, String) -> Unit,
     onSaveText: (String, String) -> Unit,
-    onShareText: (String) -> Unit
+    onShareText: (String) -> Unit,
+    onOpenEbookLibrary: () -> Unit = {}
 ) {
     val openAnyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -215,7 +217,8 @@ fun UniversalFilesScreen(
                     },
                     onPickSvg = { openAnyLauncher.launch(arrayOf("image/svg+xml", "*/*")) },
                     onPickText = { openAnyLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
-                    onPickPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) }
+                    onPickPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                    onOpenEbooks = onOpenEbookLibrary
                 )
             } else {
                 FilePreviewContent(
@@ -243,7 +246,8 @@ private fun FileHubPickerView(
     onPickPpt: () -> Unit,
     onPickSvg: () -> Unit,
     onPickText: () -> Unit,
-    onPickPdf: () -> Unit
+    onPickPdf: () -> Unit,
+    onOpenEbooks: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -387,6 +391,43 @@ private fun FileHubPickerView(
                 modifier = Modifier.weight(1f),
                 onClick = onPickPdf
             )
+        }
+
+        // Featured eBook Reader card (EPUB & MOBI)
+        GlassCard(
+            shape = RoundedCornerShape(22.dp),
+            strong = true,
+            elevation = 6.dp,
+            contentPadding = PaddingValues(14.dp),
+            onClick = onOpenEbooks,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(
+                            Brush.linearGradient(listOf(Color(0xFF14B8A6), Color(0xFF4F46E5)))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.MenuBook, null, tint = Color.White, modifier = Modifier.size(25.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("eBook Reader", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        FormatBadge("EPUB", Color(0xFF0D9488))
+                        FormatBadge("MOBI", Color(0xFF4F46E5))
+                    }
+                    Text(
+                        "Large books, HTML+JS, Paged/Scroll, highlights, underlines, bookmarks & 5 themes — offline.",
+                        fontSize = 11.sp,
+                        color = DayColors.InkMuted
+                    )
+                }
+            }
         }
 
         GlassCard(
