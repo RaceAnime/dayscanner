@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.TextSnippet
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -123,6 +124,7 @@ fun UniversalFilesScreen(
     onShareText: (String) -> Unit,
     onOpenEbookLibrary: () -> Unit = {},
     onOpenCodeStudio: () -> Unit = {},
+    onOpenConverter: () -> Unit = {},
     onSaveEditedText: (ParsedFilePreview, String) -> Unit = { _, _ -> },
     onSaveEditedSheets: (ParsedFilePreview, List<ParsedSheet>) -> Unit = { _, _ -> },
     onSaveEditedDocx: (ParsedFilePreview, List<Pair<String, Boolean>>) -> Unit = { _, _ -> },
@@ -234,7 +236,8 @@ fun UniversalFilesScreen(
                     onPickText = { openAnyLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
                     onPickPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
                     onOpenEbooks = onOpenEbookLibrary,
-                    onOpenCodeStudio = onOpenCodeStudio
+                    onOpenCodeStudio = onOpenCodeStudio,
+                    onOpenConverter = onOpenConverter
                 )
             } else {
                 FilePreviewContent(
@@ -268,7 +271,8 @@ private fun FileHubPickerView(
     onPickText: () -> Unit,
     onPickPdf: () -> Unit,
     onOpenEbooks: () -> Unit = {},
-    onOpenCodeStudio: () -> Unit = {}
+    onOpenCodeStudio: () -> Unit = {},
+    onOpenConverter: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -483,6 +487,44 @@ private fun FileHubPickerView(
                     }
                     Text(
                         "Offline code editor & runner for Python, JS, HTML, SQL, JSON + syntax editor for C, C++, Java, Kotlin & Shell.",
+                        fontSize = 11.sp,
+                        color = DayColors.InkMuted
+                    )
+                }
+            }
+        }
+
+        // Featured Offline File Converter card
+        GlassCard(
+            shape = RoundedCornerShape(22.dp),
+            strong = true,
+            elevation = 6.dp,
+            contentPadding = PaddingValues(14.dp),
+            onClick = onOpenConverter,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(
+                            Brush.linearGradient(listOf(DayColors.CyanBright, Color(0xFF059669)))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.SwapHoriz, null, tint = Color.White, modifier = Modifier.size(25.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text("File Converter", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        FormatBadge("PDF", Color(0xFFDC2626))
+                        FormatBadge("IMG", Color(0xFF0D9488))
+                        FormatBadge("OFFICE", Color(0xFF2563EB))
+                    }
+                    Text(
+                        "Convert Images, SVG, PDF, Word, Excel, CSV, JSON, PPT, HTML, MD, EPUB & MOBI — 100% offline.",
                         fontSize = 11.sp,
                         color = DayColors.InkMuted
                     )

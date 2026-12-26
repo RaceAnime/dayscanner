@@ -86,6 +86,7 @@ import com.dayscanner.app.ui.screens.DocumentDetailScreen
 import com.dayscanner.app.ui.screens.EbookLibraryScreen
 import com.dayscanner.app.ui.screens.EbookReaderScreen
 import com.dayscanner.app.ui.screens.ExportPdfDialog
+import com.dayscanner.app.ui.screens.FileConverterScreen
 import com.dayscanner.app.ui.screens.HomeScreen
 import com.dayscanner.app.ui.screens.IdCardCollageScreen
 import com.dayscanner.app.ui.screens.OcrScreen
@@ -271,6 +272,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
             is AppRoute.EbookReader -> vm.navigate(AppRoute.EbookLibrary)
             is AppRoute.EbookLibrary -> vm.navigate(AppRoute.Home)
             is AppRoute.CodeStudio -> vm.navigate(AppRoute.FileHub)
+            is AppRoute.FileConverter -> vm.navigate(AppRoute.FileHub)
             is AppRoute.Signature -> {
                 if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
                 else vm.navigate(AppRoute.Home)
@@ -524,6 +526,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onShareText = vm::sharePlainText,
                         onOpenEbookLibrary = { vm.navigate(AppRoute.EbookLibrary) },
                         onOpenCodeStudio = { vm.navigate(AppRoute.CodeStudio) },
+                        onOpenConverter = { vm.navigate(AppRoute.FileConverter) },
                         onSaveEditedText = vm::saveEditedText,
                         onSaveEditedSheets = vm::saveEditedSheets,
                         onSaveEditedDocx = vm::saveEditedDocx,
@@ -573,6 +576,16 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onDeleteFile = vm::deleteCodeFile,
                         onExportFile = vm::exportCodeFile,
                         onShareFile = vm::shareCodeFile
+                    )
+                }
+                is AppRoute.FileConverter -> {
+                    FileConverterScreen(
+                        source = state.convertSource,
+                        output = state.convertOutput,
+                        onBack = { vm.navigate(AppRoute.FileHub) },
+                        onPickFiles = vm::selectFilesToConvert,
+                        onConvert = vm::runFileConversion,
+                        onShareOutput = vm::shareConvertedFiles
                     )
                 }
                 is AppRoute.Settings -> {

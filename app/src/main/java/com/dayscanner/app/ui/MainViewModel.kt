@@ -28,10 +28,14 @@ import com.dayscanner.app.engine.BgRemover
 import com.dayscanner.app.engine.CodeFile
 import com.dayscanner.app.engine.CodeLanguage
 import com.dayscanner.app.engine.CodeRepository
+import com.dayscanner.app.engine.ConversionOutput
+import com.dayscanner.app.engine.ConvertTarget
+import com.dayscanner.app.engine.ConverterSource
 import com.dayscanner.app.engine.EbookAnnotation
 import com.dayscanner.app.engine.EbookBookmark
 import com.dayscanner.app.engine.EbookMeta
 import com.dayscanner.app.engine.EbookRepository
+import com.dayscanner.app.engine.FileConverterEngine
 import com.dayscanner.app.engine.FileFormatKind
 import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.OcrEngine
@@ -77,6 +81,7 @@ sealed class AppRoute {
     data object EbookLibrary : AppRoute()
     data class EbookReader(val bookId: String) : AppRoute()
     data object CodeStudio : AppRoute()
+    data object FileConverter : AppRoute()
     data object Settings : AppRoute()
 }
 
@@ -96,7 +101,9 @@ data class MainUiState(
     val ebooks: List<EbookMeta> = emptyList(),
     val readerSettings: ReaderSettings = ReaderSettings(),
     val ebookError: String? = null,
-    val codeFiles: List<CodeFile> = emptyList()
+    val codeFiles: List<CodeFile> = emptyList(),
+    val convertSource: ConverterSource? = null,
+    val convertOutput: ConversionOutput? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -2357,5 +2364,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toast("Could not share code file")
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Offline Universal File Converter
+    // ---------------------------------------------------------------------
+    fun selectFilesToConvert(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val ctx = appContext()
+        viewModelScope.launch(Dispatchers.IO) {
+            val src = FileConverterEngine.inspectSelection(ctx, uris)
+            _state.update { it.copy(convertSource = src, convertOutput = null) }
+        }
+    }
+
+    fun runFileConversion(source: ConverterSource, target: ConvertTarget, quality: Int, transparentSvg: Boolean) {
+        val ctx = appContext()
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Converting to ${target.label}…", convertOutput = null) }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    FileConverterEngine.convert(
+                        context = ctx,
+                        source = source,
+                        target = target,
+                        workDir = repo.cameraCacheDir,
+                        outDir = repo.exportsDir,
+                        quality = quality,
+                        transparentSvg = transparentSvg
+                    )
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { out ->
+                _state.update { it.copy(convertOutput = out) }
+                toast("Converted ${out.files.size} file(s) to ${target.label}!")
+            }.onFailure { err ->
+                toast("Conversion failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun shareConvertedFiles(files: List<File>, mime: String) {
+        val existing = files.filter { it.exists() }
+        if (existing.isEmpty()) return
+        if (existing.size == 1) {
+            shareFile(existing.first(), mime)
+            return
+        }
+        val ctx = appContext()
+        val uris = ArrayList(
+            existing.map { FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", it) }
+        )
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mime
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share converted files").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(chooser)
     }
 }
