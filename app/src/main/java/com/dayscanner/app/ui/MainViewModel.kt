@@ -25,9 +25,6 @@ import com.dayscanner.app.data.ScanPage
 import com.dayscanner.app.data.SignatureAsset
 import com.dayscanner.app.data.SortOrder
 import com.dayscanner.app.engine.BgRemover
-import com.dayscanner.app.engine.CodeFile
-import com.dayscanner.app.engine.CodeLanguage
-import com.dayscanner.app.engine.CodeRepository
 import com.dayscanner.app.engine.ConversionOutput
 import com.dayscanner.app.engine.ConvertTarget
 import com.dayscanner.app.engine.ConverterSource
@@ -40,10 +37,8 @@ import com.dayscanner.app.engine.FileFormatKind
 import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.OcrEngine
 import com.dayscanner.app.engine.OcrLanguage
-import com.dayscanner.app.engine.OfficeWriters
 import com.dayscanner.app.engine.ParsedFilePreview
 import com.dayscanner.app.engine.ParsedSheet
-import com.dayscanner.app.engine.ParsedSlide
 import com.dayscanner.app.engine.PassportPaper
 import com.dayscanner.app.engine.PassportPhotoItem
 import com.dayscanner.app.engine.PassportSheetOptions
@@ -80,7 +75,6 @@ sealed class AppRoute {
     data object FileHub : AppRoute()
     data object EbookLibrary : AppRoute()
     data class EbookReader(val bookId: String) : AppRoute()
-    data object CodeStudio : AppRoute()
     data object FileConverter : AppRoute()
     data object Settings : AppRoute()
 }
@@ -101,7 +95,6 @@ data class MainUiState(
     val ebooks: List<EbookMeta> = emptyList(),
     val readerSettings: ReaderSettings = ReaderSettings(),
     val ebookError: String? = null,
-    val codeFiles: List<CodeFile> = emptyList(),
     val convertSource: ConverterSource? = null,
     val convertOutput: ConversionOutput? = null
 )
@@ -109,7 +102,6 @@ data class MainUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val repo = DocumentRepository(application)
     val ebookRepo = EbookRepository(application)
-    val codeRepo = CodeRepository(application)
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -139,7 +131,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val bytes = repo.estimateTotalStorageBytes(docs)
             val books = ebookRepo.loadLibrary()
             val readerPrefs = ebookRepo.loadReaderSettings()
-            val codeList = codeRepo.loadFiles()
             _state.update {
                 it.copy(
                     documents = docs,
@@ -147,8 +138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     signatures = sigs,
                     storageBytes = bytes,
                     ebooks = books,
-                    readerSettings = readerPrefs,
-                    codeFiles = codeList
+                    readerSettings = readerPrefs
                 )
             }
         }
@@ -1745,14 +1735,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             importEbook(uri)
             return
         }
-        if (ext in listOf("py", "c", "cpp", "cc", "h", "hpp", "java", "js", "mjs", "kt", "sql", "sh")) {
-            viewModelScope.launch(Dispatchers.IO) {
-                val txt = runCatching { ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty()
-                createCodeFile(displayName, CodeLanguage.fromFileName(displayName), txt)
-            }
-            navigate(AppRoute.CodeStudio)
-            return
-        }
         // Regular raster image picked in File Hub -> import directly as a scan page!
         if ((mime.orEmpty().startsWith("image/") && mime != "image/svg+xml") ||
             ext in listOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
@@ -2020,132 +2002,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------------------------------------------------------------------
-    // Universal File Hub In-App Editors (Save edited DOCX/XLSX/PPTX/SVG/TXT)
-    // ---------------------------------------------------------------------
-    fun saveEditedText(preview: ParsedFilePreview, newText: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val base = preview.fileName.substringBeforeLast('.').ifBlank { "edited" }
-                val ext = preview.fileName.substringAfterLast('.', "txt").lowercase()
-                    .takeIf { it in listOf("txt", "md", "json", "html", "htm", "csv", "svg") } ?: "txt"
-                val out = File(repo.exportsDir, safeFileName("${base}_edited", ext))
-                out.writeText(newText, Charsets.UTF_8)
-                val mime = when (ext) {
-                    "svg" -> "image/svg+xml"
-                    "csv" -> "text/csv"
-                    "json" -> "application/json"
-                    "html", "htm" -> "text/html"
-                    "md" -> "text/markdown"
-                    else -> "text/plain"
-                }
-                PdfEngine.saveToDownloads(appContext(), out, out.name, mime)
-                val updated = if (preview.kind == FileFormatKind.SVG) {
-                    UniversalFileEngine.parseFile(out, out.name, FileFormatKind.SVG, repo.cameraCacheDir)
-                } else {
-                    preview.copy(
-                        fileName = out.name,
-                        cachedPath = out.absolutePath,
-                        plainText = newText,
-                        paragraphs = newText.lines().map { it to false }
-                    )
-                }
-                _state.update { it.copy(filePreview = updated) }
-                out
-            }.onSuccess {
-                toast("Saved ${it.name} to Downloads/Dayscanner")
-            }.onFailure { err ->
-                toast("Save failed: ${err.localizedMessage ?: "error"}")
-            }
-        }
-    }
-
-    fun saveEditedSheets(preview: ParsedFilePreview, editedSheets: List<ParsedSheet>) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val base = preview.fileName.substringBeforeLast('.').ifBlank { "workbook" }
-                val out = File(repo.exportsDir, safeFileName("${base}_edited", "xlsx"))
-                OfficeWriters.writeXlsx(editedSheets, out)
-                PdfEngine.saveToDownloads(
-                    appContext(),
-                    out,
-                    out.name,
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
-                val updated = preview.copy(
-                    fileName = out.name,
-                    cachedPath = out.absolutePath,
-                    sheets = editedSheets,
-                    summary = "${editedSheets.size} sheet(s) · Edited"
-                )
-                _state.update { it.copy(filePreview = updated) }
-                out
-            }.onSuccess {
-                toast("Saved ${it.name} to Downloads/Dayscanner")
-            }.onFailure { err ->
-                toast("Excel save failed: ${err.localizedMessage ?: "error"}")
-            }
-        }
-    }
-
-    fun saveEditedDocx(preview: ParsedFilePreview, editedParagraphs: List<Pair<String, Boolean>>) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val base = preview.fileName.substringBeforeLast('.').ifBlank { "document" }
-                val out = File(repo.exportsDir, safeFileName("${base}_edited", "docx"))
-                OfficeWriters.writeDocx(editedParagraphs, out)
-                PdfEngine.saveToDownloads(
-                    appContext(),
-                    out,
-                    out.name,
-                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                )
-                val updated = preview.copy(
-                    fileName = out.name,
-                    cachedPath = out.absolutePath,
-                    paragraphs = editedParagraphs,
-                    plainText = editedParagraphs.joinToString("\n\n") { it.first },
-                    renderedPagePaths = emptyList(),
-                    summary = "${editedParagraphs.size} paragraph(s) · Edited"
-                )
-                _state.update { it.copy(filePreview = updated) }
-                out
-            }.onSuccess {
-                toast("Saved ${it.name} to Downloads/Dayscanner")
-            }.onFailure { err ->
-                toast("Word save failed: ${err.localizedMessage ?: "error"}")
-            }
-        }
-    }
-
-    fun saveEditedPptx(preview: ParsedFilePreview, editedSlides: List<ParsedSlide>) {
-        viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Saving edited PowerPoint…") }
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    val base = preview.fileName.substringBeforeLast('.').ifBlank { "presentation" }
-                    val out = File(repo.exportsDir, safeFileName("${base}_edited", "pptx"))
-                    OfficeWriters.writePptx(editedSlides, out)
-                    PdfEngine.saveToDownloads(
-                        appContext(),
-                        out,
-                        out.name,
-                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                    )
-                    val refreshed = UniversalFileEngine.parseFile(out, out.name, FileFormatKind.PPTX, repo.cameraCacheDir)
-                    _state.update { it.copy(filePreview = refreshed) }
-                    out
-                }
-            }
-            _state.update { it.copy(isBusy = false, busyMessage = "") }
-            res.onSuccess {
-                toast("Saved ${it.name} to Downloads/Dayscanner")
-            }.onFailure { err ->
-                toast("PPTX save failed: ${err.localizedMessage ?: "error"}")
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------------
     // Offline eBook Reader & Library (EPUB 2/3, MOBI/PRC/AZW)
     // ---------------------------------------------------------------------
     fun importEbook(uri: Uri) {
@@ -2310,60 +2166,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val text = sb.toString()
         saveTextToDownloads("${book.title}_notes", text)
         sharePlainText(text)
-    }
-
-    // ---------------------------------------------------------------------
-    // Offline Code Studio (Editor + JS/HTML/SQL/JSON/Python Runners)
-    // ---------------------------------------------------------------------
-    fun saveCodeFile(file: CodeFile) {
-        val next = _state.value.codeFiles.map { if (it.id == file.id) file else it }
-        _state.update { it.copy(codeFiles = next) }
-        viewModelScope.launch(Dispatchers.IO) { codeRepo.saveFiles(next) }
-    }
-
-    fun createCodeFile(name: String, language: CodeLanguage, content: String) {
-        val fresh = CodeFile(name = name, language = language, content = content)
-        val next = listOf(fresh) + _state.value.codeFiles
-        _state.update { it.copy(codeFiles = next) }
-        viewModelScope.launch(Dispatchers.IO) { codeRepo.saveFiles(next) }
-        toast("Created $name")
-    }
-
-    fun deleteCodeFile(fileId: String) {
-        val next = _state.value.codeFiles.filterNot { it.id == fileId }
-        _state.update { it.copy(codeFiles = next) }
-        viewModelScope.launch(Dispatchers.IO) { codeRepo.saveFiles(next) }
-    }
-
-    fun exportCodeFile(file: CodeFile) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val safe = file.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "code.${file.language.ext}" }
-                val out = File(repo.exportsDir, safe)
-                out.writeText(file.content, Charsets.UTF_8)
-                PdfEngine.saveToDownloads(appContext(), out, out.name, "text/plain")
-                out
-            }.onSuccess {
-                toast("Saved ${it.name} to Downloads/Dayscanner")
-            }.onFailure {
-                toast("Could not save code file")
-            }
-        }
-    }
-
-    fun shareCodeFile(file: CodeFile) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val safe = file.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "code.${file.language.ext}" }
-                val out = File(repo.exportsDir, safe)
-                out.writeText(file.content, Charsets.UTF_8)
-                out
-            }.onSuccess {
-                withContext(Dispatchers.Main) { shareFile(it, "text/plain") }
-            }.onFailure {
-                toast("Could not share code file")
-            }
-        }
     }
 
     // ---------------------------------------------------------------------

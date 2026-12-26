@@ -132,14 +132,6 @@
                 <data android:pathPattern=".*\\.mobi" />
                 <data android:pathPattern=".*\\.prc" />
                 <data android:pathPattern=".*\\.azw" />
-                <data android:pathPattern=".*\\.py" />
-                <data android:pathPattern=".*\\.c" />
-                <data android:pathPattern=".*\\.cpp" />
-                <data android:pathPattern=".*\\.java" />
-                <data android:pathPattern=".*\\.js" />
-                <data android:pathPattern=".*\\.kt" />
-                <data android:pathPattern=".*\\.sql" />
-                <data android:pathPattern=".*\\.sh" />
             </intent-filter>
         </activity>
 

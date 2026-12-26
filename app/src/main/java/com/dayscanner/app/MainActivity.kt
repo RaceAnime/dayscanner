@@ -81,7 +81,6 @@ import com.dayscanner.app.ui.MainViewModel
 import com.dayscanner.app.ui.components.GlassBackdrop
 import com.dayscanner.app.ui.components.GlassCard
 import com.dayscanner.app.ui.components.bouncyClickable
-import com.dayscanner.app.ui.screens.CodeStudioScreen
 import com.dayscanner.app.ui.screens.DocumentDetailScreen
 import com.dayscanner.app.ui.screens.EbookLibraryScreen
 import com.dayscanner.app.ui.screens.EbookReaderScreen
@@ -271,7 +270,6 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
             }
             is AppRoute.EbookReader -> vm.navigate(AppRoute.EbookLibrary)
             is AppRoute.EbookLibrary -> vm.navigate(AppRoute.Home)
-            is AppRoute.CodeStudio -> vm.navigate(AppRoute.FileHub)
             is AppRoute.FileConverter -> vm.navigate(AppRoute.FileHub)
             is AppRoute.Signature -> {
                 if (r.attachDocId != null) vm.navigate(AppRoute.DocDetail(r.attachDocId))
@@ -525,12 +523,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onSaveText = vm::saveTextToDownloads,
                         onShareText = vm::sharePlainText,
                         onOpenEbookLibrary = { vm.navigate(AppRoute.EbookLibrary) },
-                        onOpenCodeStudio = { vm.navigate(AppRoute.CodeStudio) },
-                        onOpenConverter = { vm.navigate(AppRoute.FileConverter) },
-                        onSaveEditedText = vm::saveEditedText,
-                        onSaveEditedSheets = vm::saveEditedSheets,
-                        onSaveEditedDocx = vm::saveEditedDocx,
-                        onSaveEditedPptx = vm::saveEditedPptx
+                        onOpenConverter = { vm.navigate(AppRoute.FileConverter) }
                     )
                 }
                 is AppRoute.EbookLibrary -> {
@@ -566,17 +559,6 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                     } else {
                         vm.navigate(AppRoute.EbookLibrary)
                     }
-                }
-                is AppRoute.CodeStudio -> {
-                    CodeStudioScreen(
-                        files = state.codeFiles,
-                        onBack = { vm.navigate(AppRoute.FileHub) },
-                        onSaveFile = vm::saveCodeFile,
-                        onCreateFile = vm::createCodeFile,
-                        onDeleteFile = vm::deleteCodeFile,
-                        onExportFile = vm::exportCodeFile,
-                        onShareFile = vm::shareCodeFile
-                    )
                 }
                 is AppRoute.FileConverter -> {
                     FileConverterScreen(
