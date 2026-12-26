@@ -31,7 +31,7 @@ import kotlin.math.roundToInt
  *  - Rich inline runs (bold, italic, underline, font size, text color, highlight)
  *  - Paragraph alignment (left, center, right, justify), shading & spacing
  *  - Bulleted / numbered lists
- *  - Embedded images (word/media/*) at exact aspect ratios
+ *  - Embedded images (from word/media) at exact aspect ratios
  *  - Real Word tables (w:tbl) with column widths, cell shading & borders
  *  - Explicit page breaks
  */
