@@ -364,7 +364,9 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState())
                     ) {
+                        FormatBadge("DOC", Color(0xFF2563EB))
                         FormatBadge("DOCX", Color(0xFF2563EB))
+                        FormatBadge("XLS", Color(0xFF059669))
                         FormatBadge("XLSX", Color(0xFF059669))
                         FormatBadge("PPTX", Color(0xFFEA580C))
                         FormatBadge("SVG", Color(0xFF0D9488))

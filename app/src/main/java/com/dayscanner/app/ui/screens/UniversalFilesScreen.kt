@@ -80,8 +80,11 @@ import java.io.File
 
 private val ALL_SUPPORTED_MIMES = arrayOf(
     "image/svg+xml",
+    "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-powerpoint",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "application/pdf",
     "text/csv",
@@ -180,6 +183,7 @@ fun UniversalFilesScreen(
                     onPickWord = {
                         openAnyLauncher.launch(
                             arrayOf(
+                                "application/msword",
                                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                 "application/octet-stream",
                                 "*/*"
@@ -189,6 +193,7 @@ fun UniversalFilesScreen(
                     onPickExcel = {
                         openAnyLauncher.launch(
                             arrayOf(
+                                "application/vnd.ms-excel",
                                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                 "text/csv",
                                 "text/tab-separated-values",
@@ -301,7 +306,7 @@ private fun FileHubPickerView(
             FormatHubTile(
                 icon = Icons.Rounded.Description,
                 title = "Word Doc",
-                ext = "DOCX",
+                ext = "DOC · DOCX",
                 subtitle = "Read, paginate to A4 PDF & import",
                 accent = Color(0xFF2563EB),
                 modifier = Modifier.weight(1f),
@@ -310,7 +315,7 @@ private fun FileHubPickerView(
             FormatHubTile(
                 icon = Icons.Rounded.TableChart,
                 title = "Excel & CSV",
-                ext = "XLSX · CSV",
+                ext = "XLS · XLSX · CSV",
                 subtitle = "Multi-sheet grid, PDF & CSV export",
                 accent = Color(0xFF059669),
                 modifier = Modifier.weight(1f),
@@ -458,7 +463,7 @@ private fun FilePreviewContent(
                 GlassChip("PNG (White)", selected = false, icon = Icons.Rounded.Image) { onExportSvgPng(false) }
                 GlassChip(if (darkChecker) "Light BG" else "Dark BG", selected = darkChecker) { darkChecker = !darkChecker }
             }
-            if ((preview.kind == FileFormatKind.XLSX || preview.kind == FileFormatKind.CSV) && preview.sheets.isNotEmpty()) {
+            if ((preview.kind == FileFormatKind.XLSX || preview.kind == FileFormatKind.XLS || preview.kind == FileFormatKind.CSV) && preview.sheets.isNotEmpty()) {
                 GlassChip("Export CSV", selected = false, icon = Icons.Rounded.Download) {
                     preview.sheets.getOrNull(activeSheetIdx)?.let(onExportSheetCsv)
                 }
@@ -507,7 +512,7 @@ private fun FilePreviewContent(
                     }
                 }
 
-                FileFormatKind.DOCX, FileFormatKind.TEXT -> {
+                FileFormatKind.DOCX, FileFormatKind.DOC, FileFormatKind.TEXT -> {
                     GlassCard(
                         shape = RoundedCornerShape(24.dp),
                         strong = true,
@@ -540,7 +545,7 @@ private fun FilePreviewContent(
                     }
                 }
 
-                FileFormatKind.XLSX, FileFormatKind.CSV -> {
+                FileFormatKind.XLSX, FileFormatKind.XLS, FileFormatKind.CSV -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         if (preview.sheets.size > 1) {
                             Row(
@@ -654,10 +659,12 @@ private fun FilePreviewContent(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    if (slide.embeddedImagePath != null && File(slide.embeddedImagePath).exists()) {
-                                        val img = remember(slide.embeddedImagePath) {
+                                    val slideImgs = slide.embeddedImagePaths.filter { File(it).exists() }
+                                    if (slideImgs.size == 1) {
+                                        val p = slideImgs.first()
+                                        val img = remember(p) {
                                             BitmapFactory.Options().apply { inSampleSize = 2 }.let {
-                                                BitmapFactory.decodeFile(slide.embeddedImagePath, it)
+                                                BitmapFactory.decodeFile(p, it)
                                             }
                                         }
                                         if (img != null) {
@@ -671,6 +678,34 @@ private fun FilePreviewContent(
                                                     .clip(RoundedCornerShape(14.dp))
                                                     .background(Color(0xFFF3F8FA))
                                             )
+                                        }
+                                    } else if (slideImgs.size > 1) {
+                                        slideImgs.take(6).chunked(2).forEach { pair ->
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                pair.forEach { p ->
+                                                    val img = remember(p) {
+                                                        BitmapFactory.Options().apply { inSampleSize = 2 }.let {
+                                                            BitmapFactory.decodeFile(p, it)
+                                                        }
+                                                    }
+                                                    if (img != null) {
+                                                        Image(
+                                                            bitmap = img.asImageBitmap(),
+                                                            contentDescription = null,
+                                                            contentScale = ContentScale.Fit,
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .aspectRatio(4f / 3f)
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                                .background(Color(0xFFF3F8FA))
+                                                        )
+                                                    }
+                                                }
+                                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                            }
                                         }
                                     }
                                     slide.bullets.forEach { b ->

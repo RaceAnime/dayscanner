@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vm.attachActivity(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
@@ -117,8 +118,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        vm.attachActivity(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        vm.attachActivity(this)
         handleIncomingIntent(intent)
     }
 
@@ -126,8 +133,18 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                val type = intent.type.orEmpty().lowercase()
+                when {
+                    type == "application/pdf" -> vm.importPdfAsDocument(uri)
+                    type == "image/svg+xml" -> vm.openUniversalFile(uri)
+                    type.startsWith("image/") -> vm.importImageUris(listOf(uri))
+                    else -> vm.openUniversalFile(uri)
+                }
+            }
             Intent.ACTION_SEND -> {
-                val type = intent.type.orEmpty()
+                val type = intent.type.orEmpty().lowercase()
                 val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
@@ -138,10 +155,6 @@ class MainActivity : ComponentActivity() {
                         type.startsWith("application/pdf") -> vm.importPdfAsDocument(uri)
                         type == "image/svg+xml" -> vm.openUniversalFile(uri)
                         type.startsWith("image/") -> vm.importImageUris(listOf(uri))
-                        type.startsWith("text/") ||
-                            type.contains("wordprocessingml") ||
-                            type.contains("spreadsheetml") ||
-                            type.contains("presentationml") -> vm.openUniversalFile(uri)
                         else -> vm.openUniversalFile(uri)
                     }
                 }

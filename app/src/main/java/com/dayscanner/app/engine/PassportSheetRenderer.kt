@@ -128,6 +128,18 @@ object PassportSheetRenderer {
         val pages = mutableListOf<List<PlacedPhoto>>()
         var cursor = 0
         while (cursor < expanded.size) {
+            val remaining = expanded.size - cursor
+            // Only rotate photos 90° when allowRotate is ON AND rotating strictly fits
+            // more photos when we actually need extra capacity (never rotate just 3 upright photos!).
+            val first = expanded[cursor]
+            val fW = first.widthMm.coerceIn(10f, availW)
+            val fH = first.heightMm.coerceIn(10f, availH)
+            val upCap = max(1, floor((availW + gap) / (fW + gap)).toInt()) *
+                max(1, floor((availH + gap) / (fH + gap)).toInt())
+            val rotCap = max(1, floor((availW + gap) / (fH + gap)).toInt()) *
+                max(1, floor((availH + gap) / (fW + gap)).toInt())
+            val shouldRotateBatch = opts.allowRotate && fW < fH && rotCap > upCap && remaining > upCap
+
             val placed = mutableListOf<PlacedPhoto>()
             var rowY = 0f
             var rowH = 0f
@@ -141,7 +153,7 @@ object PassportSheetRenderer {
                 var iw = it.widthMm.coerceIn(10f, availW)
                 var ih = it.heightMm.coerceIn(10f, availH)
                 var rotated = false
-                if (opts.allowRotate && iw < ih) {
+                if (shouldRotateBatch && iw < ih) {
                     val tmp = iw; iw = ih; ih = tmp
                     rotated = true
                 }

@@ -480,7 +480,14 @@ fun PassportStudioScreen(
                     GlassCard(shape = RoundedCornerShape(20.dp), strong = true, contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                Text("Allow rotating photos (90°)", modifier = Modifier.weight(1f))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-rotate to fit more (90°)")
+                                    Text(
+                                        "Stays upright unless sideways strictly fits more copies on the page",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = DayColors.InkMuted
+                                    )
+                                }
                                 Switch(checked = options.allowRotate, onCheckedChange = { options = options.copy(allowRotate = it) })
                             }
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

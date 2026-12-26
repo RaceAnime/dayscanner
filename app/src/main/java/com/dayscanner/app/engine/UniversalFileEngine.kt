@@ -27,7 +27,9 @@ import kotlin.math.min
 enum class FileFormatKind(val label: String, val ext: String, val accentHex: String) {
     SVG("SVG Vector", "svg", "#0D9488"),
     DOCX("Word Doc", "docx", "#2563EB"),
+    DOC("Word .doc", "doc", "#2563EB"),
     XLSX("Excel Sheet", "xlsx", "#059669"),
+    XLS("Excel .xls", "xls", "#059669"),
     CSV("CSV Table", "csv", "#10B981"),
     PPTX("PowerPoint", "pptx", "#EA580C"),
     TEXT("Text / MD", "txt", "#4F46E5"),
@@ -44,8 +46,10 @@ data class ParsedSlide(
     val index: Int,
     val title: String,
     val bullets: List<String>,
-    val embeddedImagePath: String? = null
-)
+    val embeddedImagePaths: List<String> = emptyList()
+) {
+    val embeddedImagePath: String? get() = embeddedImagePaths.firstOrNull()
+}
 
 data class ParsedFilePreview(
     val kind: FileFormatKind,
@@ -86,13 +90,43 @@ object UniversalFileEngine {
         return when {
             ext == "svg" || mime.contains("svg") -> FileFormatKind.SVG
             ext == "docx" || mime.contains("wordprocessingml") -> FileFormatKind.DOCX
+            ext == "doc" || mime == "application/msword" -> FileFormatKind.DOC
             ext == "xlsx" || mime.contains("spreadsheetml") -> FileFormatKind.XLSX
-            ext == "csv" || ext == "tsv" || mime.contains("csv") -> FileFormatKind.CSV
+            ext == "xls" || mime.contains("ms-excel") || mime.contains("vnd.ms-excel") -> FileFormatKind.XLS
+            ext == "csv" || ext == "tsv" || mime.contains("csv") || mime.contains("tab-separated") -> FileFormatKind.CSV
             ext == "pptx" || mime.contains("presentationml") -> FileFormatKind.PPTX
             ext in listOf("txt", "md", "log", "json", "xml") || mime.startsWith("text/") -> FileFormatKind.TEXT
             ext == "pdf" || mime.contains("pdf") -> FileFormatKind.PDF
             else -> FileFormatKind.UNKNOWN
         }
+    }
+
+    /**
+     * Sniffs magic bytes when Android provides a generic MIME/name (e.g. from Telegram / Drive).
+     */
+    fun detectFormatFromFile(file: File, initial: FileFormatKind): FileFormatKind {
+        if (initial != FileFormatKind.UNKNOWN) return initial
+        return runCatching {
+            val head = ByteArray(1024)
+            val n = file.inputStream().use { it.read(head) }.coerceAtLeast(0)
+            if (n >= 4 && head[0] == '%'.code.toByte() && head[1] == 'P'.code.toByte() &&
+                head[2] == 'D'.code.toByte() && head[3] == 'F'.code.toByte()
+            ) return FileFormatKind.PDF
+            if (n >= 4 && LegacyOfficeParser.isZip(head)) {
+                ZipFile(file).use { z ->
+                    if (z.getEntry("word/document.xml") != null) return FileFormatKind.DOCX
+                    if (z.getEntry("xl/workbook.xml") != null) return FileFormatKind.XLSX
+                    if (z.getEntry("ppt/presentation.xml") != null) return FileFormatKind.PPTX
+                }
+            }
+            val text = String(head, 0, n, Charsets.UTF_8).lowercase()
+            when {
+                text.contains("<svg") -> FileFormatKind.SVG
+                text.contains("<table") || text.contains("<workbook") -> FileFormatKind.XLS
+                text.startsWith("{\\rtf") -> FileFormatKind.DOC
+                else -> FileFormatKind.UNKNOWN
+            }
+        }.getOrDefault(initial)
     }
 
     fun copyUriToCache(context: Context, uri: Uri, cacheDir: File, fileName: String): File {
@@ -110,7 +144,9 @@ object UniversalFileEngine {
         return when (kind) {
             FileFormatKind.SVG -> parseSvg(file, displayName, workDir)
             FileFormatKind.DOCX -> parseDocx(file, displayName)
+            FileFormatKind.DOC -> LegacyOfficeParser.parseDoc(file, displayName)
             FileFormatKind.XLSX -> parseXlsx(file, displayName)
+            FileFormatKind.XLS -> LegacyOfficeParser.parseXls(file, displayName)
             FileFormatKind.CSV -> parseCsv(file, displayName)
             FileFormatKind.PPTX -> parsePptx(file, displayName, workDir)
             FileFormatKind.TEXT -> parseText(file, displayName)
@@ -415,10 +451,13 @@ object UniversalFileEngine {
     }
 
     // ---------------------------------------------------------------------
-    // PowerPoint (.pptx) OOXML reader (slides + text + embedded image!)
+    // PowerPoint (.pptx) OOXML reader — TRUE per-slide _rels image mapping!
     // ---------------------------------------------------------------------
     private fun parsePptx(file: File, displayName: String, workDir: File): ParsedFilePreview {
         val slides = mutableListOf<ParsedSlide>()
+        val extractedCache = mutableMapOf<String, String>()
+        val stamp = System.currentTimeMillis()
+
         ZipFile(file).use { zip ->
             val slideEntries = zip.entries().asSequence()
                 .filter { it.name.matches(Regex("ppt/slides/slide\\d+\\.xml")) }
@@ -426,13 +465,14 @@ object UniversalFileEngine {
                     it.name.filter(Char::isDigit).toIntOrNull() ?: 0
                 }
                 .toList()
-            val mediaEntries = zip.entries().asSequence()
-                .filter { it.name.startsWith("ppt/media/") && it.name.lowercase().let { n -> n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") } }
-                .sortedBy { it.name }
-                .toList()
 
             slideEntries.forEachIndexed { idx, entry ->
+                val slideNumStr = entry.name.substringAfterLast('/').removePrefix("slide").removeSuffix(".xml")
+                val relsPath = "ppt/slides/_rels/slide$slideNumStr.xml.rels"
+                val relsMap = readSlideImageRels(zip, relsPath)
+
                 val lines = mutableListOf<String>()
+                val referencedTargets = linkedSetOf<String>()
                 zip.getInputStream(entry).use { ins ->
                     val parser = newXmlParser(ins)
                     var inP = false
@@ -443,14 +483,23 @@ object UniversalFileEngine {
                         val name = parser.name?.substringAfter(':') ?: ""
                         when (event) {
                             XmlPullParser.START_TAG -> {
-                                if (name == "p") { inP = true; buf.clear() }
-                                else if (name == "t" && inP) inT = true
+                                when (name) {
+                                    "p" -> { inP = true; buf.clear() }
+                                    "t" -> if (inP) inT = true
+                                    "br" -> if (inP) buf.append(" ")
+                                    "blip" -> {
+                                        val rId = parser.getAttributeValue(null, "r:embed")
+                                            ?: parser.getAttributeValue(null, "embed")
+                                        val target = rId?.let { relsMap[it] }
+                                        if (target != null) referencedTargets.add(target)
+                                    }
+                                }
                             }
                             XmlPullParser.TEXT -> if (inP && inT) buf.append(parser.text)
                             XmlPullParser.END_TAG -> {
                                 if (name == "t") inT = false
                                 else if (name == "p" && inP) {
-                                    val t = buf.toString().trim()
+                                    val t = buf.toString().replace(Regex("\\s+"), " ").trim()
                                     if (t.isNotEmpty()) lines.add(t)
                                     inP = false
                                 }
@@ -459,18 +508,26 @@ object UniversalFileEngine {
                         event = parser.next()
                     }
                 }
-                val title = lines.firstOrNull() ?: "Slide ${idx + 1}"
-                val bullets = if (lines.size > 1) lines.drop(1) else emptyList()
 
-                // Try attaching matching embedded slide image if present
-                val imgPath = mediaEntries.getOrNull(idx)?.let { mEntry ->
+                // Extract ONLY images actually referenced on this exact slide!
+                val slideImages = referencedTargets.mapNotNull { zipTarget ->
+                    val low = zipTarget.lowercase()
+                    if (!(low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp"))) {
+                        return@mapNotNull null
+                    }
+                    extractedCache[zipTarget]?.takeIf { File(it).exists() }?.let { return@mapNotNull it }
+                    val mEntry = zip.getEntry(zipTarget) ?: return@mapNotNull null
                     runCatching {
-                        val outF = File(workDir, "ppt_m_${idx}_${mEntry.name.substringAfterLast('/')}")
+                        val outF = File(workDir, "ppt_${stamp}_${mEntry.name.substringAfterLast('/')}")
                         zip.getInputStream(mEntry).use { i -> FileOutputStream(outF).use { o -> i.copyTo(o) } }
+                        extractedCache[zipTarget] = outF.absolutePath
                         outF.absolutePath
                     }.getOrNull()
                 }
-                slides.add(ParsedSlide(idx + 1, title, bullets, imgPath))
+
+                val title = lines.firstOrNull() ?: "Slide ${idx + 1}"
+                val bullets = if (lines.size > 1) lines.drop(1) else emptyList()
+                slides.add(ParsedSlide(idx + 1, title, bullets, slideImages))
             }
         }
         val plain = slides.joinToString("\n\n") { s ->
@@ -484,6 +541,34 @@ object UniversalFileEngine {
             plainText = plain,
             slides = slides
         )
+    }
+
+    private fun readSlideImageRels(zip: ZipFile, relsEntryPath: String): Map<String, String> {
+        val entry = zip.getEntry(relsEntryPath) ?: return emptyMap()
+        val map = mutableMapOf<String, String>()
+        runCatching {
+            zip.getInputStream(entry).use { ins ->
+                val parser = newXmlParser(ins)
+                var event = parser.eventType
+                while (event != XmlPullParser.END_DOCUMENT) {
+                    if (event == XmlPullParser.START_TAG && (parser.name?.substringAfter(':') == "Relationship")) {
+                        val id = parser.getAttributeValue(null, "Id")
+                        val type = parser.getAttributeValue(null, "Type").orEmpty()
+                        val target = parser.getAttributeValue(null, "Target").orEmpty()
+                        if (id != null && type.contains("image", ignoreCase = true) && target.isNotBlank()) {
+                            val resolved = when {
+                                target.startsWith("/") -> target.removePrefix("/")
+                                target.startsWith("../") -> "ppt/" + target.removePrefix("../")
+                                else -> "ppt/slides/$target"
+                            }
+                            map[id] = resolved
+                        }
+                    }
+                    event = parser.next()
+                }
+            }
+        }
+        return map
     }
 
     // ---------------------------------------------------------------------
@@ -644,8 +729,8 @@ object UniversalFileEngine {
             canvas.drawRect(0f, 0f, w.toFloat(), 14f, Paint().apply { color = Color.parseColor("#00B4CC") })
             canvas.drawText("Slide ${s.index}", 84f, 80f, badgePaint)
 
-            val hasImg = s.embeddedImagePath != null && File(s.embeddedImagePath).exists()
-            val textMaxW = if (hasImg) w * 0.50f else (w - 168f)
+            val validImgs = s.embeddedImagePaths.filter { File(it).exists() }.take(4)
+            val textMaxW = if (validImgs.isNotEmpty()) w * 0.48f else (w - 168f)
 
             var y = 160f
             wrapText(s.title, titlePaint, textMaxW).take(3).forEach { line ->
@@ -663,18 +748,33 @@ object UniversalFileEngine {
                 y += 12f
             }
 
-            if (hasImg) {
-                BitmapFactory.decodeFile(s.embeddedImagePath)?.let { img ->
-                    val dst = RectF(w * 0.56f, 120f, w - 80f, h - 80f)
-                    val sc = min(dst.width() / img.width, dst.height() / img.height)
-                    val dw = img.width * sc
-                    val dh = img.height * sc
-                    canvas.drawBitmap(
-                        img, null,
-                        RectF(dst.centerX() - dw / 2f, dst.centerY() - dh / 2f, dst.centerX() + dw / 2f, dst.centerY() + dh / 2f),
-                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            if (validImgs.isNotEmpty()) {
+                val area = RectF(w * 0.54f, 110f, w - 70f, h - 70f)
+                val cols = if (validImgs.size > 1) 2 else 1
+                val rows = if (validImgs.size > 2) 2 else 1
+                val gap = 22f
+                val cellW = (area.width() - gap * (cols - 1)) / cols
+                val cellH = (area.height() - gap * (rows - 1)) / rows
+                validImgs.forEachIndexed { idx, path ->
+                    val r = idx / cols
+                    val c = idx % cols
+                    val dst = RectF(
+                        area.left + c * (cellW + gap),
+                        area.top + r * (cellH + gap),
+                        area.left + c * (cellW + gap) + cellW,
+                        area.top + r * (cellH + gap) + cellH
                     )
-                    img.recycle()
+                    BitmapFactory.decodeFile(path)?.let { img ->
+                        val sc = min(dst.width() / img.width, dst.height() / img.height)
+                        val dw = img.width * sc
+                        val dh = img.height * sc
+                        canvas.drawBitmap(
+                            img, null,
+                            RectF(dst.centerX() - dw / 2f, dst.centerY() - dh / 2f, dst.centerX() + dw / 2f, dst.centerY() + dh / 2f),
+                            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                        )
+                        img.recycle()
+                    }
                 }
             }
             bmp

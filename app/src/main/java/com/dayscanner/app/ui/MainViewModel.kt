@@ -1,5 +1,6 @@
 package com.dayscanner.app.ui
 
+import android.app.Activity
 import android.app.Application
 import android.content.ClipData
 import android.content.Context
@@ -7,6 +8,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PointF
 import android.net.Uri
+import android.print.PrintAttributes
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
@@ -44,6 +46,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 sealed class AppRoute {
@@ -82,6 +85,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    private var activityRef: WeakReference<Activity>? = null
+
+    fun attachActivity(activity: Activity) {
+        activityRef = WeakReference(activity)
+    }
+
+    private fun safePrint(
+        pdfFile: File,
+        jobName: String,
+        mediaSize: PrintAttributes.MediaSize = PrintAttributes.MediaSize.ISO_A4
+    ) {
+        val act = activityRef?.get()
+        if (act == null || !PrintHelper.printPdf(act, pdfFile, jobName, mediaSize)) {
+            toast("Could not open print dialog — PDF saved in Downloads")
+        }
+    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -492,8 +512,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             result.onSuccess { (odd, even) ->
                 when (action) {
-                    "print_odd" -> odd?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
-                    "print_even" -> even?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
+                    "print_odd" -> odd?.let { safePrint(it, it.nameWithoutExtension) }
+                    "print_even" -> even?.let { safePrint(it, it.nameWithoutExtension) }
                     else -> {
                         val msg = if (even != null) "Saved ODD & EVEN PDFs to Downloads/Dayscanner"
                         else "Saved ODD PDF to Downloads/Dayscanner"
@@ -550,8 +570,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             result.onSuccess { (odd, even) ->
                 when (action) {
-                    "print_odd" -> odd?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
-                    "print_even" -> even?.let { PrintHelper.printPdf(appContext(), it, it.nameWithoutExtension) }
+                    "print_odd" -> odd?.let { safePrint(it, it.nameWithoutExtension) }
+                    "print_even" -> even?.let { safePrint(it, it.nameWithoutExtension) }
                     else -> {
                         val msg = if (even != null) "Saved ODD & EVEN PDFs to Downloads/Dayscanner"
                         else "Saved ODD PDF to Downloads/Dayscanner"
@@ -1171,7 +1191,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             res.onSuccess { (pdfFile, count) ->
                 when (mode) {
                     "jpg" -> toast("Saved $count HD sheet(s) to Pictures/Dayscanner")
-                    "print" -> pdfFile?.let { PrintHelper.printPdf(appContext(), it, "Passport Sheet") }
+                    "print" -> pdfFile?.let {
+                        val ms = when (opts.paper) {
+                            PassportPaper.PHOTO_4X6 -> PrintAttributes.MediaSize.NA_INDEX_4X6
+                            PassportPaper.LETTER -> PrintAttributes.MediaSize.NA_LETTER
+                            PassportPaper.LEGAL -> PrintAttributes.MediaSize.NA_LEGAL
+                            else -> PrintAttributes.MediaSize.ISO_A4
+                        }
+                        safePrint(it, "Passport Sheet", ms)
+                    }
                     else -> pdfFile?.let { toast("Saved 300 DPI PDF (${it.name}) to Downloads/Dayscanner") }
                 }
             }.onFailure { err ->
@@ -1283,7 +1311,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             result.onSuccess { pdf ->
                 when {
-                    print -> PrintHelper.printPdf(appContext(), pdf, doc.title)
+                    print -> safePrint(pdf, doc.title)
                     share -> shareFile(pdf, "application/pdf")
                     else -> {
                         val saved = withContext(Dispatchers.IO) {
@@ -1461,14 +1489,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = appContext()
         val displayName = UniversalFileEngine.queryDisplayName(ctx, uri)
         val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
-        val kind = UniversalFileEngine.detectFormat(displayName, mime)
+        val initialKind = UniversalFileEngine.detectFormat(displayName, mime)
 
-        if (kind == FileFormatKind.PDF) {
+        if (initialKind == FileFormatKind.PDF) {
             importPdfAsDocument(uri)
-            return
-        }
-        if (kind == FileFormatKind.UNKNOWN) {
-            toast("Unsupported format: $displayName")
             return
         }
 
@@ -1478,25 +1502,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val cached = UniversalFileEngine.copyUriToCache(ctx, uri, repo.cameraCacheDir, displayName)
-                    UniversalFileEngine.parseFile(cached, displayName, kind, repo.cameraCacheDir)
+                    val kind = UniversalFileEngine.detectFormatFromFile(cached, initialKind)
+                    if (kind == FileFormatKind.PDF) return@runCatching null to cached
+                    if (kind == FileFormatKind.UNKNOWN) error("Unsupported format: $displayName")
+                    UniversalFileEngine.parseFile(cached, displayName, kind, repo.cameraCacheDir) to cached
                 }
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
-            res.onSuccess { preview ->
-                _state.update { it.copy(filePreview = preview) }
+            res.onSuccess { (preview, _) ->
+                if (preview == null) {
+                    importPdfAsDocument(uri)
+                } else {
+                    _state.update { it.copy(filePreview = preview) }
+                }
             }.onFailure { err ->
-                toast("Could not open file: ${err.localizedMessage ?: "error"}")
+                toast(err.localizedMessage ?: "Could not open file")
             }
         }
     }
 
     private fun renderPreviewBitmaps(preview: ParsedFilePreview): List<Bitmap> = when (preview.kind) {
         FileFormatKind.SVG -> listOf(UniversalFileEngine.renderSvgHighRes(preview.cachedPath, maxDim = 2600, transparentBg = false))
-        FileFormatKind.DOCX, FileFormatKind.TEXT -> UniversalFileEngine.renderParagraphPages(
+        FileFormatKind.DOCX, FileFormatKind.DOC, FileFormatKind.TEXT -> UniversalFileEngine.renderParagraphPages(
             preview.paragraphs.ifEmpty { listOf("(Empty document)" to false) },
             preview.fileName.substringBeforeLast('.')
         )
-        FileFormatKind.XLSX, FileFormatKind.CSV -> preview.sheets.flatMap { UniversalFileEngine.renderSheetToPages(it) }
+        FileFormatKind.XLSX, FileFormatKind.XLS, FileFormatKind.CSV -> preview.sheets.flatMap { UniversalFileEngine.renderSheetToPages(it) }
         FileFormatKind.PPTX -> UniversalFileEngine.renderSlidesToPages(preview.slides)
         else -> emptyList()
     }
