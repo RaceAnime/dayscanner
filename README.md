@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/sovereign-symbol.png" width="88" alt="Great Love Sovereign" />
+  <img src="assets/dayscanner-icon.png" width="104" alt="Dayscanner icon" />
 </p>
 
 <h1 align="center">Dayscanner</h1>
