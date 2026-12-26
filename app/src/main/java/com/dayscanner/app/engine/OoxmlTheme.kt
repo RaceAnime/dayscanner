@@ -1,16 +1,19 @@
 package com.dayscanner.app.engine
 
 import android.graphics.Color
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.w3c.dom.Node
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.InputStream
 import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.roundToInt
 
 /**
- * Shared OOXML Theme & Color Resolver for PowerPoint (.pptx), Word (.docx), and Excel (.xlsx).
- * Supports srgbClr, sysClr, schemeClr (dk1/lt1/dk2/lt2/accent1..6/tx1/bg1/tx2/bg2/hlink),
- * plus lumMod, lumOff, tint, shade, and alpha color transforms.
+ * Shared OOXML Theme, Color, and DOM XML Helper for PowerPoint (.pptx), Word (.docx), and Excel (.xlsx).
+ * Uses built-in Android DOM (DocumentBuilderFactory) so self-closing tags can NEVER break tree parsing!
  */
 object OoxmlTheme {
 
@@ -33,43 +36,92 @@ object OoxmlTheme {
         XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
             .newPullParser().apply { setInput(ins, "UTF-8") }
 
+    fun parseDom(zip: ZipFile, path: String): Document? {
+        val entry = zip.getEntry(path) ?: return null
+        return runCatching {
+            val dbf = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+                isValidating = false
+            }
+            zip.getInputStream(entry).use { ins -> dbf.newDocumentBuilder().parse(ins) }
+        }.getOrNull()
+    }
+
+    fun localName(node: Node): String = (node.nodeName ?: "").substringAfter(':')
+
+    fun childElements(parent: Node, local: String? = null): List<Element> {
+        val list = mutableListOf<Element>()
+        val nl = parent.childNodes
+        for (i in 0 until nl.length) {
+            val n = nl.item(i)
+            if (n is Element && (local == null || localName(n) == local)) list.add(n)
+        }
+        return list
+    }
+
+    fun firstChild(parent: Node, local: String): Element? {
+        val nl = parent.childNodes
+        for (i in 0 until nl.length) {
+            val n = nl.item(i)
+            if (n is Element && localName(n) == local) return n
+        }
+        return null
+    }
+
+    fun firstDescendant(parent: Node, local: String): Element? {
+        val nl = parent.childNodes
+        for (i in 0 until nl.length) {
+            val n = nl.item(i)
+            if (n is Element) {
+                if (localName(n) == local) return n
+                firstDescendant(n, local)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun attrLocal(el: Element, local: String): String? {
+        val attrs = el.attributes ?: return null
+        for (i in 0 until attrs.length) {
+            val a = attrs.item(i)
+            val n = a.nodeName
+            if (n == local || n.substringAfter(':') == local) return a.nodeValue
+        }
+        return null
+    }
+
+    fun attrExact(el: Element, exact: String): String? {
+        val attrs = el.attributes ?: return null
+        for (i in 0 until attrs.length) {
+            val a = attrs.item(i)
+            if (a.nodeName == exact) return a.nodeValue
+        }
+        return null
+    }
+
+    fun attr(p: XmlPullParser, localName: String): String? {
+        for (i in 0 until p.attributeCount) {
+            val n = p.getAttributeName(i)
+            if (n == localName || n.substringAfter(':') == localName) return p.getAttributeValue(i)
+        }
+        return null
+    }
+
     fun loadThemeColors(zip: ZipFile, themePath: String = "ppt/theme/theme1.xml"): Map<String, Int> {
         val map = DEFAULT_SCHEME.toMutableMap()
-        val entry = zip.getEntry(themePath)
-            ?: zip.entries().asSequence().firstOrNull {
-                val n = it.name.lowercase()
-                n.contains("theme/theme") && n.endsWith(".xml")
-            }
-            ?: return finalizeAliases(map)
+        val entryPath = if (zip.getEntry(themePath) != null) themePath
+        else zip.entries().asSequence().firstOrNull {
+            val n = it.name.lowercase()
+            n.contains("theme/theme") && n.endsWith(".xml")
+        }?.name ?: return finalizeAliases(map)
 
-        runCatching {
-            zip.getInputStream(entry).use { ins ->
-                val p = newParser(ins)
-                var inClrScheme = false
-                var curSlot: String? = null
-                var event = p.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    val name = p.name?.substringAfter(':') ?: ""
-                    when (event) {
-                        XmlPullParser.START_TAG -> {
-                            if (name == "clrScheme") {
-                                inClrScheme = true
-                            } else if (inClrScheme && name in DEFAULT_SCHEME.keys) {
-                                curSlot = name
-                            } else if (inClrScheme && curSlot != null) {
-                                when (name) {
-                                    "srgbClr" -> attr(p, "val")?.let { parseHexColor(it) }?.let { map[curSlot!!] = it }
-                                    "sysClr" -> (attr(p, "lastClr") ?: attr(p, "val"))?.let { parseHexColor(it) }?.let { map[curSlot!!] = it }
-                                }
-                            }
-                        }
-                        XmlPullParser.END_TAG -> {
-                            if (name == "clrScheme") inClrScheme = false
-                            else if (name == curSlot) curSlot = null
-                        }
-                    }
-                    event = p.next()
-                }
+        val doc = parseDom(zip, entryPath) ?: return finalizeAliases(map)
+        val clrScheme = firstDescendant(doc.documentElement, "clrScheme") ?: return finalizeAliases(map)
+        childElements(clrScheme).forEach { slotEl ->
+            val slot = localName(slotEl)
+            if (slot in DEFAULT_SCHEME.keys) {
+                firstChild(slotEl, "srgbClr")?.let { attrLocal(it, "val") }?.let { parseHexColor(it) }?.let { map[slot] = it }
+                    ?: firstChild(slotEl, "sysClr")?.let { attrLocal(it, "lastClr") ?: attrLocal(it, "val") }?.let { parseHexColor(it) }?.let { map[slot] = it }
             }
         }
         return finalizeAliases(map)
@@ -88,69 +140,48 @@ object OoxmlTheme {
         val clean = raw.trim().removePrefix("#")
         return runCatching {
             when (clean.length) {
-                6 -> Color.parseColor("#$clean")
-                8 -> Color.parseColor("#$clean")
+                6, 8 -> Color.parseColor("#$clean")
                 else -> null
             }
         }.getOrNull()
     }
 
-    fun attr(p: XmlPullParser, localName: String): String? {
-        for (i in 0 until p.attributeCount) {
-            val n = p.getAttributeName(i)
-            if (n == localName || n.substringAfter(':') == localName) return p.getAttributeValue(i)
-        }
-        return null
-    }
-
-    /**
-     * Reads a color element (srgbClr / schemeClr / sysClr / prstClr) with optional
-     * lumMod, lumOff, tint, shade, alpha child modifiers.
-     */
-    fun readColorNode(
-        p: XmlPullParser,
-        tagName: String,
-        scheme: Map<String, Int>
-    ): Int? {
-        var base: Int? = when (tagName) {
-            "srgbClr" -> attr(p, "val")?.let { parseHexColor(it) }
-            "schemeClr" -> attr(p, "val")?.let { scheme[it] }
-            "sysClr" -> (attr(p, "lastClr") ?: attr(p, "val"))?.let { parseHexColor(it) }
-            "prstClr" -> presetColor(attr(p, "val").orEmpty())
+    fun resolveColorElement(colorEl: Element, scheme: Map<String, Int>): Int? {
+        val tag = localName(colorEl)
+        val base = when (tag) {
+            "srgbClr" -> attrLocal(colorEl, "val")?.let { parseHexColor(it) }
+            "schemeClr" -> attrLocal(colorEl, "val")?.let { scheme[it] }
+            "sysClr" -> (attrLocal(colorEl, "lastClr") ?: attrLocal(colorEl, "val"))?.let { parseHexColor(it) }
+            "prstClr" -> presetColor(attrLocal(colorEl, "val").orEmpty())
             else -> null
-        }
-        if (p.isEmptyElementTag) return base
+        } ?: return null
 
-        var lumMod = 1.0f
-        var lumOff = 0.0f
+        var lumMod = 1f
+        var lumOff = 0f
         var tint: Float? = null
         var shade: Float? = null
-        var alpha = 1.0f
-
-        var depth = 1
-        while (depth > 0) {
-            val event = p.next()
-            if (event == XmlPullParser.END_DOCUMENT) break
-            val name = p.name?.substringAfter(':') ?: ""
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    depth++
-                    val v = attr(p, "val")?.toFloatOrNull()?.div(100000f)
-                    if (v != null) {
-                        when (name) {
-                            "lumMod" -> lumMod = v
-                            "lumOff" -> lumOff = v
-                            "tint" -> tint = v
-                            "shade" -> shade = v
-                            "alpha" -> alpha = v.coerceIn(0f, 1f)
-                        }
-                    }
-                }
-                XmlPullParser.END_TAG -> depth--
+        var alpha = 1f
+        childElements(colorEl).forEach { mod ->
+            val v = attrLocal(mod, "val")?.toFloatOrNull()?.div(100000f) ?: return@forEach
+            when (localName(mod)) {
+                "lumMod" -> lumMod = v
+                "lumOff" -> lumOff = v
+                "tint" -> tint = v
+                "shade" -> shade = v
+                "alpha" -> alpha = v.coerceIn(0f, 1f)
             }
         }
-        base = base ?: return null
         return applyTransforms(base, lumMod, lumOff, tint, shade, alpha)
+    }
+
+    fun readFirstColorIn(container: Element, scheme: Map<String, Int>): Int? {
+        for (ch in childElements(container)) {
+            val n = localName(ch)
+            if (n == "srgbClr" || n == "schemeClr" || n == "sysClr" || n == "prstClr") {
+                return resolveColorElement(ch, scheme)
+            }
+        }
+        return null
     }
 
     fun applyTransforms(
@@ -192,15 +223,9 @@ object OoxmlTheme {
 
     fun applyExcelTint(color: Int, tint: Double): Int {
         if (tint == 0.0) return color
-        val r = Color.red(color) / 255f
-        val g = Color.green(color) / 255f
-        val b = Color.blue(color) / 255f
-        val hsl = rgbToHsl(r, g, b)
-        hsl[2] = if (tint < 0) {
-            (hsl[2] * (1.0 + tint)).toFloat().coerceIn(0f, 1f)
-        } else {
-            (hsl[2] * (1.0 - tint) + tint).toFloat().coerceIn(0f, 1f)
-        }
+        val hsl = rgbToHsl(Color.red(color) / 255f, Color.green(color) / 255f, Color.blue(color) / 255f)
+        hsl[2] = if (tint < 0) (hsl[2] * (1.0 + tint)).toFloat().coerceIn(0f, 1f)
+        else (hsl[2] * (1.0 - tint) + tint).toFloat().coerceIn(0f, 1f)
         val rgb = hslToRgb(hsl[0], hsl[1], hsl[2])
         return Color.rgb(
             (rgb[0] * 255f).roundToInt().coerceIn(0, 255),
@@ -262,25 +287,13 @@ object OoxmlTheme {
     }
 
     fun readRels(zip: ZipFile, relsPath: String, baseDir: String): Map<String, Pair<String, String>> {
-        val entry = zip.getEntry(relsPath) ?: return emptyMap()
+        val doc = parseDom(zip, relsPath) ?: return emptyMap()
         val map = mutableMapOf<String, Pair<String, String>>()
-        runCatching {
-            zip.getInputStream(entry).use { ins ->
-                val p = newParser(ins)
-                var e = p.eventType
-                while (e != XmlPullParser.END_DOCUMENT) {
-                    if (e == XmlPullParser.START_TAG && (p.name?.substringAfter(':') == "Relationship")) {
-                        val id = attr(p, "Id")
-                        val type = attr(p, "Type").orEmpty()
-                        val raw = attr(p, "Target").orEmpty().replace("\\", "/").replace("%20", " ")
-                        if (id != null && raw.isNotBlank()) {
-                            val resolved = resolvePath(baseDir, raw)
-                            map[id] = type to resolved
-                        }
-                    }
-                    e = p.next()
-                }
-            }
+        childElements(doc.documentElement, "Relationship").forEach { el ->
+            val id = attrLocal(el, "Id") ?: return@forEach
+            val type = attrLocal(el, "Type").orEmpty()
+            val raw = attrLocal(el, "Target").orEmpty().replace("\\", "/").replace("%20", " ")
+            if (raw.isNotBlank()) map[id] = type to resolvePath(baseDir, raw)
         }
         return map
     }

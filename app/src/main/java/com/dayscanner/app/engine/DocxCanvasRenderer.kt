@@ -12,36 +12,30 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.style.AbsoluteSizeSpan
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
-import org.xmlpull.v1.XmlPullParser
+import org.w3c.dom.Element
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipFile
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * True-style OOXML Word (.docx) A4 Page Canvas Renderer.
- * Renders real formatted document pages with:
- *  - Theme colors & styles.xml inheritance (Title, Heading 1..4, Normal)
- *  - Rich inline runs (bold, italic, underline, font size, text color, highlight)
- *  - Paragraph alignment (left, center, right, justify), shading & spacing
- *  - Bulleted / numbered lists
- *  - Embedded images (from word/media) at exact aspect ratios
- *  - Real Word tables (w:tbl) with column widths, cell shading & borders
- *  - Explicit page breaks
+ * DOM-backed OOXML Word (.docx) A4 Page Canvas Renderer.
+ * Built on Android's native DocumentBuilderFactory — ZERO XmlPullParser depth bugs possible!
+ * Renders real formatted A4 pages with styles, per-run font sizes, bold/italic/underline,
+ * colors, highlights, alignment, shading, bullets, embedded images, tables, and page breaks.
  */
 object DocxCanvasRenderer {
 
-    private const val PAGE_W = 1240 // 150 DPI A4 — crisp & fast!
+    private const val PAGE_W = 1240
     private const val PAGE_H = 1754
-    private const val MARGIN_X = 88f
+    private const val MARGIN_X = 86f
     private const val MARGIN_Y = 82f
-    private const val PT_TO_PX = 150f / 72f // 2.0833 px per pt
+    private const val PT_TO_PX = 150f / 72f
 
     private data class StyleDef(
         val sizePt: Float? = null,
@@ -72,15 +66,13 @@ object DocxCanvasRenderer {
             val indentLevel: Int = 0,
             val pageBreakBefore: Boolean = false,
             val runs: List<WRun> = emptyList(),
-            val imageZipPaths: List<Pair<String, Float>> = emptyList() // (zipPath, widthFraction)
+            val imageZipPaths: List<Pair<String, Float>> = emptyList()
         ) : DocBlock()
 
         data class Table(
             val colWeights: List<Float>,
             val rows: List<List<TableCell>>
         ) : DocBlock()
-
-        data object PageBreak : DocBlock()
     }
 
     private data class TableCell(
@@ -101,49 +93,40 @@ object DocxCanvasRenderer {
         val stamp = System.currentTimeMillis()
         val blocks = mutableListOf<DocBlock>()
         val textParas = mutableListOf<Pair<String, Boolean>>()
-        val rels: Map<String, Pair<String, String>>
 
         ZipFile(docxFile).use { zip ->
             val scheme = OoxmlTheme.loadThemeColors(zip, "word/theme/theme1.xml")
-            rels = OoxmlTheme.readRels(zip, "word/_rels/document.xml.rels", "word")
+            val rels = OoxmlTheme.readRels(zip, "word/_rels/document.xml.rels", "word")
             val styles = readStyles(zip, scheme)
-            val docEntry = zip.getEntry("word/document.xml") ?: error("Invalid DOCX file")
+            val docDom = OoxmlTheme.parseDom(zip, "word/document.xml") ?: error("Invalid DOCX file")
+            val body = OoxmlTheme.firstDescendant(docDom.documentElement, "body") ?: docDom.documentElement
 
-            zip.getInputStream(docEntry).use { ins ->
-                val p = OoxmlTheme.newParser(ins)
-                var event = p.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    val name = p.name?.substringAfter(':') ?: ""
-                    if (event == XmlPullParser.START_TAG) {
-                        when (name) {
-                            "p" -> {
-                                val blk = parseParagraph(p, styles, rels, scheme)
-                                if (blk != null) {
-                                    blocks.add(blk)
-                                    val txt = blk.runs.joinToString("") { it.text }.trim()
-                                    if (txt.isNotEmpty()) {
-                                        val isH = blk.runs.any { it.sizePt >= 14f || (it.bold && txt.length < 72) }
-                                        textParas.add(txt to isH)
-                                    }
-                                }
-                            }
-                            "tbl" -> {
-                                val tbl = parseTable(p, styles, scheme)
-                                if (tbl.rows.isNotEmpty()) {
-                                    blocks.add(tbl)
-                                    tbl.rows.forEach { row ->
-                                        val line = row.joinToString(" | ") { it.text.replace('\n', ' ').trim() }
-                                        if (line.isNotBlank()) textParas.add(line to false)
-                                    }
-                                }
+            OoxmlTheme.childElements(body).forEach { el ->
+                when (OoxmlTheme.localName(el)) {
+                    "p" -> {
+                        val blk = parseParagraph(el, styles, rels, scheme)
+                        if (blk != null) {
+                            blocks.add(blk)
+                            val txt = blk.runs.joinToString("") { it.text }.trim()
+                            if (txt.isNotEmpty()) {
+                                val isH = blk.runs.any { it.sizePt >= 14f || (it.bold && txt.length < 72) }
+                                textParas.add(txt to isH)
                             }
                         }
                     }
-                    event = p.next()
+                    "tbl" -> {
+                        val tbl = parseTable(el, styles, rels, scheme)
+                        if (tbl.rows.isNotEmpty()) {
+                            blocks.add(tbl)
+                            tbl.rows.forEach { row ->
+                                val line = row.joinToString(" | ") { it.text.replace('\n', ' ').trim() }
+                                if (line.isNotBlank()) textParas.add(line to false)
+                            }
+                        }
+                    }
                 }
             }
 
-            // Render blocks onto crisp A4 Bitmap pages
             val pagePaths = paginateAndDraw(zip, blocks, workDir, stamp)
             val plain = textParas.joinToString("\n\n") { it.first }
             return RenderedDoc(pagePaths, plain, textParas)
@@ -151,298 +134,147 @@ object DocxCanvasRenderer {
     }
 
     private fun readStyles(zip: ZipFile, scheme: Map<String, Int>): Map<String, StyleDef> {
-        val map = mutableMapOf<String, StyleDef>(
+        val map = mutableMapOf(
             "Title" to StyleDef(sizePt = 24f, bold = true, color = Color.parseColor("#0F172A"), spaceAfterPt = 10f),
             "Subtitle" to StyleDef(sizePt = 15f, italic = true, color = Color.parseColor("#475569"), spaceAfterPt = 8f),
             "Heading1" to StyleDef(sizePt = 18f, bold = true, color = Color.parseColor("#007E8F"), spaceBeforePt = 10f, spaceAfterPt = 5f),
             "Heading2" to StyleDef(sizePt = 15f, bold = true, color = Color.parseColor("#0F4C5C"), spaceBeforePt = 8f, spaceAfterPt = 4f),
             "Heading3" to StyleDef(sizePt = 13f, bold = true, color = Color.parseColor("#1E293B"), spaceBeforePt = 6f, spaceAfterPt = 3f)
         )
-        val entry = zip.getEntry("word/styles.xml") ?: return map
-        runCatching {
-            zip.getInputStream(entry).use { ins ->
-                val p = OoxmlTheme.newParser(ins)
-                var curId: String? = null
-                var sz: Float? = null; var b: Boolean? = null; var it: Boolean? = null; var col: Int? = null
-                var spA: Float? = null; var spB: Float? = null
-                var event = p.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    val name = p.name?.substringAfter(':') ?: ""
-                    when (event) {
-                        XmlPullParser.START_TAG -> when (name) {
-                            "style" -> {
-                                curId = OoxmlTheme.attr(p, "styleId")
-                                sz = null; b = null; it = null; col = null; spA = null; spB = null
-                            }
-                            "sz" -> if (curId != null) OoxmlTheme.attr(p, "val")?.toFloatOrNull()?.let { sz = it / 2f }
-                            "b" -> if (curId != null) b = OoxmlTheme.attr(p, "val") != "0" && OoxmlTheme.attr(p, "val") != "false"
-                            "i" -> if (curId != null) it = OoxmlTheme.attr(p, "val") != "0" && OoxmlTheme.attr(p, "val") != "false"
-                            "color" -> if (curId != null) {
-                                col = OoxmlTheme.attr(p, "val")?.let { OoxmlTheme.parseHexColor(it) }
-                                    ?: OoxmlTheme.attr(p, "themeColor")?.let { scheme[it] }
-                            }
-                            "spacing" -> if (curId != null) {
-                                OoxmlTheme.attr(p, "after")?.toFloatOrNull()?.let { spA = it / 20f }
-                                OoxmlTheme.attr(p, "before")?.toFloatOrNull()?.let { spB = it / 20f }
-                            }
-                        }
-                        XmlPullParser.END_TAG -> if (name == "style" && curId != null) {
-                            val base = map[curId]
-                            map[curId!!] = StyleDef(
-                                sizePt = sz ?: base?.sizePt,
-                                bold = b ?: base?.bold,
-                                italic = it ?: base?.italic,
-                                color = col ?: base?.color,
-                                spaceAfterPt = spA ?: base?.spaceAfterPt,
-                                spaceBeforePt = spB ?: base?.spaceBeforePt
-                            )
-                            curId = null
-                        }
-                    }
-                    event = p.next()
-                }
+        val dom = OoxmlTheme.parseDom(zip, "word/styles.xml") ?: return map
+        OoxmlTheme.childElements(dom.documentElement, "style").forEach { st ->
+            val id = OoxmlTheme.attrLocal(st, "styleId") ?: return@forEach
+            val base = map[id]
+            val rPr = OoxmlTheme.firstChild(st, "rPr")
+            val pPr = OoxmlTheme.firstChild(st, "pPr")
+            val sz = rPr?.let { OoxmlTheme.firstChild(it, "sz") }?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(2f) }
+            val b = rPr?.let { OoxmlTheme.firstChild(it, "b") }?.let { OoxmlTheme.attrLocal(it, "val") != "0" && OoxmlTheme.attrLocal(it, "val") != "false" }
+            val it = rPr?.let { OoxmlTheme.firstChild(it, "i") }?.let { OoxmlTheme.attrLocal(it, "val") != "0" && OoxmlTheme.attrLocal(it, "val") != "false" }
+            val col = rPr?.let { OoxmlTheme.firstChild(it, "color") }?.let { c ->
+                OoxmlTheme.attrLocal(c, "val")?.takeIf { !it.equals("auto", true) }?.let { OoxmlTheme.parseHexColor(it) }
+                    ?: OoxmlTheme.attrLocal(c, "themeColor")?.let { scheme[it] }
             }
+            val sp = pPr?.let { OoxmlTheme.firstChild(it, "spacing") }
+            val spA = sp?.let { OoxmlTheme.attrLocal(it, "after")?.toFloatOrNull()?.div(20f) }
+            val spB = sp?.let { OoxmlTheme.attrLocal(it, "before")?.toFloatOrNull()?.div(20f) }
+            map[id] = StyleDef(
+                sizePt = sz ?: base?.sizePt,
+                bold = b ?: base?.bold,
+                italic = it ?: base?.italic,
+                color = col ?: base?.color,
+                spaceAfterPt = spA ?: base?.spaceAfterPt,
+                spaceBeforePt = spB ?: base?.spaceBeforePt
+            )
         }
         return map
     }
 
     private fun parseParagraph(
-        p: XmlPullParser,
+        pEl: Element,
         styles: Map<String, StyleDef>,
         rels: Map<String, Pair<String, String>>,
         scheme: Map<String, Int>
     ): DocBlock.Para? {
-        if (p.isEmptyElementTag) return null
-        var styleId = "Normal"
-        var align = "left"
-        var spaceBefore = 0f
-        var spaceAfter = 6f
-        var shadingBg: Int? = null
-        var isBullet = false
-        var indentLvl = 0
-        var pageBreakBefore = false
+        val pPr = OoxmlTheme.firstChild(pEl, "pPr")
+        val styleId = pPr?.let { OoxmlTheme.firstChild(it, "pStyle") }?.let { OoxmlTheme.attrLocal(it, "val") } ?: "Normal"
+        val baseDef = styles[styleId] ?: StyleDef(sizePt = 11f, bold = false, italic = false, color = Color.parseColor("#1E293B"))
+
+        val align = pPr?.let { OoxmlTheme.firstChild(it, "jc") }?.let { OoxmlTheme.attrLocal(it, "val") } ?: "left"
+        val spacing = pPr?.let { OoxmlTheme.firstChild(it, "spacing") }
+        val spaceBefore = spacing?.let { OoxmlTheme.attrLocal(it, "before")?.toFloatOrNull()?.div(20f) } ?: baseDef.spaceBeforePt ?: 0f
+        val spaceAfter = spacing?.let { OoxmlTheme.attrLocal(it, "after")?.toFloatOrNull()?.div(20f) } ?: baseDef.spaceAfterPt ?: 6f
+        val shadingBg = pPr?.let { OoxmlTheme.firstChild(it, "shd") }
+            ?.let { OoxmlTheme.attrLocal(it, "fill") }
+            ?.takeIf { !it.equals("auto", true) && !it.equals("FFFFFF", true) }
+            ?.let { OoxmlTheme.parseHexColor(it) }
+        val numPr = pPr?.let { OoxmlTheme.firstChild(it, "numPr") }
+        val isBullet = numPr != null
+        val indentLvl = numPr?.let { OoxmlTheme.firstChild(it, "ilvl") }?.let { OoxmlTheme.attrLocal(it, "val")?.toIntOrNull()?.coerceIn(0, 4) } ?: 0
+        var pageBreakBefore = pPr?.let { OoxmlTheme.firstChild(it, "pageBreakBefore") }
+            ?.let { OoxmlTheme.attrLocal(it, "val") != "0" && OoxmlTheme.attrLocal(it, "val") != "false" } ?: false
+
         val runs = mutableListOf<WRun>()
         val images = mutableListOf<Pair<String, Float>>()
 
-        var baseDef = StyleDef(sizePt = 11f, bold = false, italic = false, color = Color.parseColor("#1E293B"))
-        var depth = 1
-        while (depth > 0) {
-            val ev = p.next()
-            if (ev == XmlPullParser.END_DOCUMENT) break
-            val name = p.name?.substringAfter(':') ?: ""
-            when (ev) {
-                XmlPullParser.START_TAG -> when (name) {
-                    "pStyle" -> {
-                        styleId = OoxmlTheme.attr(p, "val") ?: "Normal"
-                        styles[styleId]?.let { def ->
-                            baseDef = def
-                            def.spaceAfterPt?.let { spaceAfter = it }
-                            def.spaceBeforePt?.let { spaceBefore = it }
-                        }
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "jc" -> {
-                        align = OoxmlTheme.attr(p, "val") ?: "left"
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "spacing" -> {
-                        OoxmlTheme.attr(p, "before")?.toFloatOrNull()?.let { spaceBefore = it / 20f }
-                        OoxmlTheme.attr(p, "after")?.toFloatOrNull()?.let { spaceAfter = it / 20f }
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "shd" -> {
-                        val fill = OoxmlTheme.attr(p, "fill")
-                        if (fill != null && !fill.equals("auto", true)) {
-                            shadingBg = OoxmlTheme.parseHexColor(fill)
-                        }
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "numPr" -> {
-                        isBullet = true
-                        if (!p.isEmptyElementTag) {
-                            var nd = 1
-                            while (nd > 0) {
-                                val e2 = p.next()
-                                if (e2 == XmlPullParser.END_DOCUMENT) break
-                                if (e2 == XmlPullParser.START_TAG) {
-                                    nd++
-                                    if (p.name?.substringAfter(':') == "ilvl") {
-                                        indentLvl = OoxmlTheme.attr(p, "val")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
-                                    }
-                                } else if (e2 == XmlPullParser.END_TAG) nd--
+        fun collectRun(rEl: Element) {
+            val rPr = OoxmlTheme.firstChild(rEl, "rPr")
+            val sz = rPr?.let { OoxmlTheme.firstChild(it, "sz") }?.let { OoxmlTheme.attrLocal(it, "val")?.toFloatOrNull()?.div(2f) } ?: baseDef.sizePt ?: 11f
+            val bold = rPr?.let { OoxmlTheme.firstChild(it, "b") }?.let { OoxmlTheme.attrLocal(it, "val") != "0" && OoxmlTheme.attrLocal(it, "val") != "false" } ?: baseDef.bold ?: false
+            val italic = rPr?.let { OoxmlTheme.firstChild(it, "i") }?.let { OoxmlTheme.attrLocal(it, "val") != "0" && OoxmlTheme.attrLocal(it, "val") != "false" } ?: baseDef.italic ?: false
+            val underline = rPr?.let { OoxmlTheme.firstChild(it, "u") }?.let { OoxmlTheme.attrLocal(it, "val") != "none" } ?: false
+            val color = rPr?.let { OoxmlTheme.firstChild(it, "color") }?.let { c ->
+                OoxmlTheme.attrLocal(c, "val")?.takeIf { !it.equals("auto", true) }?.let { OoxmlTheme.parseHexColor(it) }
+                    ?: OoxmlTheme.attrLocal(c, "themeColor")?.let { scheme[it] }
+            } ?: baseDef.color ?: Color.parseColor("#1E293B")
+            val highlight = rPr?.let { OoxmlTheme.firstChild(it, "highlight") }
+                ?.let { mapHighlight(OoxmlTheme.attrLocal(it, "val").orEmpty()) }
+
+            val buf = StringBuilder()
+            OoxmlTheme.childElements(rEl).forEach { child ->
+                when (OoxmlTheme.localName(child)) {
+                    "t" -> buf.append(child.textContent.orEmpty())
+                    "tab" -> buf.append("    ")
+                    "br" -> if (OoxmlTheme.attrLocal(child, "type") == "page") pageBreakBefore = true else buf.append("\n")
+                    "drawing", "pict" -> {
+                        val blip = OoxmlTheme.firstDescendant(child, "blip")
+                        if (blip != null) {
+                            val attrs = blip.attributes
+                            for (i in 0 until attrs.length) {
+                                val an = attrs.item(i).nodeName.substringAfter(':').lowercase()
+                                if (an == "embed" || an == "link") {
+                                    rels[attrs.item(i).nodeValue]?.second?.let { images.add(it to 0.90f) }
+                                }
                             }
                         }
                     }
-                    "pageBreakBefore" -> {
-                        val v = OoxmlTheme.attr(p, "val")
-                        if (v != "0" && v != "false") pageBreakBefore = true
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "r" -> {
-                        parseRun(p, baseDef, rels, scheme, runs, images) { pageBreakBefore = true }
-                    }
-                    else -> depth++
                 }
-                XmlPullParser.END_TAG -> depth--
+            }
+            if (buf.isNotEmpty()) runs.add(WRun(buf.toString(), sz, bold, italic, underline, color, highlight))
+        }
+
+        // Handle normal runs, hyperlinks, smart tags, and inserted tracked changes
+        OoxmlTheme.childElements(pEl).forEach { ch ->
+            when (OoxmlTheme.localName(ch)) {
+                "r" -> collectRun(ch)
+                "hyperlink", "ins", "smartTag", "sdtContent" -> {
+                    OoxmlTheme.childElements(ch, "r").forEach { collectRun(it) }
+                }
+                "sdt" -> {
+                    OoxmlTheme.firstChild(ch, "sdtContent")?.let { sc ->
+                        OoxmlTheme.childElements(sc, "r").forEach { collectRun(it) }
+                    }
+                }
             }
         }
+
         if (runs.isEmpty() && images.isEmpty() && !pageBreakBefore) return null
         return DocBlock.Para(align, spaceBefore, spaceAfter, shadingBg, isBullet, indentLvl, pageBreakBefore, runs, images)
     }
 
-    private fun parseRun(
-        p: XmlPullParser,
-        baseDef: StyleDef,
-        rels: Map<String, Pair<String, String>>,
-        scheme: Map<String, Int>,
-        outRuns: MutableList<WRun>,
-        outImages: MutableList<Pair<String, Float>>,
-        onPageBreak: () -> Unit
-    ) {
-        if (p.isEmptyElementTag) return
-        var sz = baseDef.sizePt ?: 11f
-        var bold = baseDef.bold ?: false
-        var italic = baseDef.italic ?: false
-        var underline = false
-        var color = baseDef.color ?: Color.parseColor("#1E293B")
-        var highlight: Int? = null
-        val buf = StringBuilder()
-
-        var depth = 1
-        while (depth > 0) {
-            val ev = p.next()
-            if (ev == XmlPullParser.END_DOCUMENT) break
-            val name = p.name?.substringAfter(':') ?: ""
-            when (ev) {
-                XmlPullParser.START_TAG -> when (name) {
-                    "sz" -> {
-                        OoxmlTheme.attr(p, "val")?.toFloatOrNull()?.let { sz = it / 2f }
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "b" -> {
-                        val v = OoxmlTheme.attr(p, "val")
-                        bold = v != "0" && v != "false"
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "i" -> {
-                        val v = OoxmlTheme.attr(p, "val")
-                        italic = v != "0" && v != "false"
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "u" -> {
-                        val v = OoxmlTheme.attr(p, "val")
-                        underline = v != "none"
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "color" -> {
-                        OoxmlTheme.attr(p, "val")?.takeIf { !it.equals("auto", true) }
-                            ?.let { OoxmlTheme.parseHexColor(it) }?.let { color = it }
-                            ?: OoxmlTheme.attr(p, "themeColor")?.let { scheme[it] }?.let { color = it }
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "highlight" -> {
-                        highlight = mapHighlightColor(OoxmlTheme.attr(p, "val").orEmpty())
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "tab" -> {
-                        buf.append("    ")
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "br" -> {
-                        if (OoxmlTheme.attr(p, "type") == "page") onPageBreak() else buf.append("\n")
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    "t" -> {
-                        if (!p.isEmptyElementTag) {
-                            while (true) {
-                                val e2 = p.next()
-                                if (e2 == XmlPullParser.TEXT) buf.append(p.text)
-                                else if (e2 == XmlPullParser.END_TAG || e2 == XmlPullParser.END_DOCUMENT) break
-                            }
-                        }
-                    }
-                    "blip" -> {
-                        for (i in 0 until p.attributeCount) {
-                            val an = p.getAttributeName(i).substringAfter(':').lowercase()
-                            if (an == "embed" || an == "link") {
-                                rels[p.getAttributeValue(i)]?.second?.let { zPath ->
-                                    outImages.add(zPath to 0.92f)
-                                }
-                            }
-                        }
-                        if (!p.isEmptyElementTag) skipElement(p)
-                    }
-                    else -> depth++
-                }
-                XmlPullParser.END_TAG -> depth--
-            }
-        }
-        if (buf.isNotEmpty()) {
-            outRuns.add(WRun(buf.toString(), sz, bold, italic, underline, color, highlight))
-        }
-    }
-
     private fun parseTable(
-        p: XmlPullParser,
+        tblEl: Element,
         styles: Map<String, StyleDef>,
+        rels: Map<String, Pair<String, String>>,
         scheme: Map<String, Int>
     ): DocBlock.Table {
-        if (p.isEmptyElementTag) return DocBlock.Table(emptyList(), emptyList())
-        val colWidths = mutableListOf<Float>()
-        val rows = mutableListOf<List<TableCell>>()
-        var curRow: MutableList<TableCell>? = null
-        var inTc = false
-        var tcBuf = StringBuilder()
-        var tcBg: Int? = null
-        var tcBold = false
-        var tcColor = Color.parseColor("#1E293B")
-        var inT = false
-        var depth = 1
-
-        while (depth > 0) {
-            val ev = p.next()
-            if (ev == XmlPullParser.END_DOCUMENT) break
-            val name = p.name?.substringAfter(':') ?: ""
-            when (ev) {
-                XmlPullParser.START_TAG -> {
-                    depth++
-                    when (name) {
-                        "gridCol" -> OoxmlTheme.attr(p, "w")?.toFloatOrNull()?.let { colWidths.add(it) }
-                        "tr" -> curRow = mutableListOf()
-                        "tc" -> {
-                            inTc = true; tcBuf = StringBuilder(); tcBg = null; tcBold = false
-                            tcColor = Color.parseColor("#1E293B")
-                        }
-                        "shd" -> if (inTc) {
-                            OoxmlTheme.attr(p, "fill")?.takeIf { !it.equals("auto", true) }
-                                ?.let { OoxmlTheme.parseHexColor(it) }?.let { tcBg = it }
-                        }
-                        "b" -> if (inTc) {
-                            val v = OoxmlTheme.attr(p, "val")
-                            if (v != "0" && v != "false") tcBold = true
-                        }
-                        "color" -> if (inTc) {
-                            OoxmlTheme.attr(p, "val")?.takeIf { !it.equals("auto", true) }
-                                ?.let { OoxmlTheme.parseHexColor(it) }?.let { tcColor = it }
-                                ?: OoxmlTheme.attr(p, "themeColor")?.let { scheme[it] }?.let { tcColor = it }
-                        }
-                        "t" -> if (inTc) inT = true
-                        "p" -> if (inTc && tcBuf.isNotEmpty()) tcBuf.append("\n")
-                    }
-                }
-                XmlPullParser.TEXT -> if (inTc && inT) tcBuf.append(p.text)
-                XmlPullParser.END_TAG -> {
-                    depth--
-                    when (name) {
-                        "t" -> inT = false
-                        "tc" -> {
-                            curRow?.add(TableCell(tcBuf.toString().trim(), tcBg, tcBold, tcColor))
-                            inTc = false
-                        }
-                        "tr" -> curRow?.let { if (it.isNotEmpty()) rows.add(it) }.also { curRow = null }
-                    }
-                }
+        val grid = OoxmlTheme.firstChild(tblEl, "tblGrid")
+        val colWidths = grid?.let {
+            OoxmlTheme.childElements(it, "gridCol").mapNotNull { c -> OoxmlTheme.attrLocal(c, "w")?.toFloatOrNull() }
+        }.orEmpty()
+        val rows = OoxmlTheme.childElements(tblEl, "tr").mapNotNull { tr ->
+            val cells = OoxmlTheme.childElements(tr, "tc").map { tc ->
+                val tcPr = OoxmlTheme.firstChild(tc, "tcPr")
+                val bg = tcPr?.let { OoxmlTheme.firstChild(it, "shd") }
+                    ?.let { OoxmlTheme.attrLocal(it, "fill") }
+                    ?.takeIf { !it.equals("auto", true) }
+                    ?.let { OoxmlTheme.parseHexColor(it) }
+                val paras = OoxmlTheme.childElements(tc, "p").mapNotNull { parseParagraph(it, styles, rels, scheme) }
+                val txt = paras.joinToString("\n") { p -> p.runs.joinToString("") { it.text }.trim() }.trim()
+                val bold = paras.any { p -> p.runs.any { it.bold } }
+                val col = paras.firstNotNullOfOrNull { p -> p.runs.firstOrNull()?.color } ?: Color.parseColor("#1E293B")
+                TableCell(txt, bg, bold, col)
             }
+            cells.takeIf { it.isNotEmpty() }
         }
         return DocBlock.Table(colWidths, rows)
     }
@@ -463,7 +295,7 @@ object DocxCanvasRenderer {
 
         fun flushPage() {
             val f = File(workDir, "docx_p_${stamp}_${pageIdx}.jpg")
-            FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
             bmp.recycle()
             outPaths.add(f.absolutePath)
             pageIdx++
@@ -478,7 +310,6 @@ object DocxCanvasRenderer {
 
         blocks.forEach { blk ->
             when (blk) {
-                is DocBlock.PageBreak -> if (y > MARGIN_Y + 20f) flushPage()
                 is DocBlock.Para -> {
                     if (blk.pageBreakBefore && y > MARGIN_Y + 20f) flushPage()
                     y += (blk.spaceBeforePt * PT_TO_PX).coerceAtMost(40f)
@@ -500,7 +331,9 @@ object DocxCanvasRenderer {
                             sb.append(r.text)
                             val en = sb.length
                             if (en > st) {
+                                val rPx = (r.sizePt * PT_TO_PX).coerceIn(14f, 64f).roundToInt()
                                 sb.setSpan(ForegroundColorSpan(r.color), st, en, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                sb.setSpan(AbsoluteSizeSpan(rPx), st, en, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                                 val stCode = when {
                                     r.bold && r.italic -> Typeface.BOLD_ITALIC
                                     r.bold -> Typeface.BOLD
@@ -538,7 +371,6 @@ object DocxCanvasRenderer {
                         y += sl.height
                     }
 
-                    // Embedded images inside paragraph
                     blk.imageZipPaths.forEach { (zPath, wFrac) ->
                         val entry = zip.getEntry(zPath) ?: return@forEach
                         val img = runCatching {
@@ -559,8 +391,7 @@ object DocxCanvasRenderer {
 
                 is DocBlock.Table -> {
                     val colCount = blk.rows.maxOfOrNull { it.size } ?: return@forEach
-                    val weights = if (blk.colWeights.size >= colCount) blk.colWeights.take(colCount)
-                    else List(colCount) { 1f }
+                    val weights = if (blk.colWeights.size >= colCount) blk.colWeights.take(colCount) else List(colCount) { 1f }
                     val wSum = weights.sum().takeIf { it > 0f } ?: colCount.toFloat()
                     val colPx = weights.map { (it / wSum) * maxW }
                     val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 19f }
@@ -596,29 +427,18 @@ object DocxCanvasRenderer {
             }
         }
         val f = File(workDir, "docx_p_${stamp}_${pageIdx}.jpg")
-        FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
         bmp.recycle()
         outPaths.add(f.absolutePath)
         return outPaths
     }
 
-    private fun mapHighlightColor(name: String): Int? = when (name.lowercase()) {
+    private fun mapHighlight(name: String): Int? = when (name.lowercase()) {
         "yellow" -> Color.parseColor("#FEF08A")
         "green" -> Color.parseColor("#BBF7D0")
         "cyan" -> Color.parseColor("#A5F3FC")
         "magenta" -> Color.parseColor("#FBCFE8")
         "lightgray" -> Color.parseColor("#E2E8F0")
         else -> null
-    }
-
-    private fun skipElement(p: XmlPullParser) {
-        if (p.isEmptyElementTag) return
-        var depth = 1
-        while (depth > 0) {
-            val ev = p.next()
-            if (ev == XmlPullParser.END_DOCUMENT) break
-            if (ev == XmlPullParser.START_TAG) depth++
-            else if (ev == XmlPullParser.END_TAG) depth--
-        }
     }
 }
