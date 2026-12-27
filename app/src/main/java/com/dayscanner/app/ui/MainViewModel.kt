@@ -808,7 +808,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val doc = getDocument(docId) ?: return
         val page = doc.pages.firstOrNull { it.id == pageId } ?: return
         val newRot = (page.rotation + 90) % 360
-        updatePageProcessing(docId, pageId, page.filter, newRot, page.brightness, page.contrast)
+        updatePageProcessing(docId, pageId, page.filter, newRot, page.brightness, page.contrast, page.sharpness)
     }
 
     fun applyFilterToAllPages(docId: String, filter: DocFilter) {
@@ -848,6 +848,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rotation: Int,
         brightness: Float,
         contrast: Float,
+        sharpness: Float = 0f,
         onDone: (() -> Unit)? = null
     ) {
         val doc = getDocument(docId) ?: return
@@ -856,7 +857,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = true, busyMessage = "Enhancing page…") }
             withContext(Dispatchers.IO) {
                 val orig = ImageProcessor.decodeSampled(page.originalPath, 3000) ?: return@withContext
-                val out = ImageProcessor.applyTransformAndFilter(orig, filter, rotation, brightness, contrast)
+                val out = ImageProcessor.applyTransformAndFilter(orig, filter, rotation, brightness, contrast, sharpness)
                 val dest = repo.newPageFile(docId, pageId, "proc_${System.currentTimeMillis()}")
                 ImageProcessor.saveJpeg(out, dest, 94)
                 if (out != orig) out.recycle()
@@ -869,7 +870,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             filter = filter,
                             rotation = rotation,
                             brightness = brightness,
-                            contrast = contrast
+                            contrast = contrast,
+                            sharpness = sharpness
                         )
                     } else it
                 }
@@ -882,27 +884,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun applyPerspectiveCrop(docId: String, pageId: String, corners: List<PointF>) {
+    fun applyPerspectiveCrop(
+        docId: String,
+        pageId: String,
+        corners: List<PointF>,
+        rotationDeg: Int? = null,
+        onDone: (() -> Unit)? = null
+    ) {
         val doc = getDocument(docId) ?: return
         val page = doc.pages.firstOrNull { it.id == pageId } ?: return
+        val rotToUse = rotationDeg ?: page.rotation
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, busyMessage = "Straightening page…") }
             withContext(Dispatchers.IO) {
                 val orig = ImageProcessor.decodeSampled(page.originalPath, 3000) ?: return@withContext
-                val rotated = if (page.rotation % 360 != 0) {
-                    val m = android.graphics.Matrix().apply { postRotate(page.rotation.toFloat()) }
+                val rotated = if (rotToUse % 360 != 0) {
+                    val m = android.graphics.Matrix().apply { postRotate(rotToUse.toFloat()) }
                     val r = Bitmap.createBitmap(orig, 0, 0, orig.width, orig.height, m, true)
                     if (r != orig) orig.recycle()
                     r
                 } else orig
                 val cropped = ImageProcessor.perspectiveCrop(rotated, corners)
                 val newOrig = repo.newPageFile(docId, pageId, "orig_${System.currentTimeMillis()}")
-                ImageProcessor.saveJpeg(cropped, newOrig, 92)
+                ImageProcessor.saveJpeg(cropped, newOrig, 94)
                 val filtered = ImageProcessor.applyTransformAndFilter(
-                    cropped, page.filter, 0, page.brightness, page.contrast
+                    cropped, page.filter, 0, page.brightness, page.contrast, page.sharpness
                 )
                 val newProc = repo.newPageFile(docId, pageId, "proc_${System.currentTimeMillis()}")
-                ImageProcessor.saveJpeg(filtered, newProc, 90)
+                ImageProcessor.saveJpeg(filtered, newProc, 92)
                 if (filtered != cropped) filtered.recycle()
                 if (cropped != rotated) cropped.recycle()
                 rotated.recycle()
@@ -925,6 +934,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             toast("Page cropped & straightened")
+            onDone?.invoke()
         }
     }
 
@@ -1137,7 +1147,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pageIds: Set<String>,
         filter: DocFilter? = null,
         rotateDelta: Int = 0,
-        autoTrim: Boolean = false
+        autoTrim: Boolean = false,
+        cleanBlur: Boolean = false,
+        autoCrop: Boolean = false
     ) {
         val doc = getDocument(docId) ?: return
         val targets = if (pageIds.isEmpty()) doc.pages.map { it.id }.toSet() else pageIds
@@ -1147,18 +1159,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val updatedPages = doc.pages.map { page ->
                     if (page.id !in targets) return@map page
                     val orig = ImageProcessor.decodeSampled(page.originalPath, 3000) ?: return@map page
-                    val workingOrig = if (autoTrim) {
-                        val trimmed = ImageProcessor.trimSolidBorders(orig)
-                        if (trimmed != orig) orig.recycle()
-                        trimmed
-                    } else orig
+                    var workingOrig = orig
+                    var origModified = false
+                    if (autoTrim) {
+                        val trimmed = ImageProcessor.trimSolidBorders(workingOrig)
+                        if (trimmed != workingOrig) {
+                            workingOrig.recycle()
+                            workingOrig = trimmed
+                            origModified = true
+                        }
+                    }
+                    if (autoCrop) {
+                        val corners = ImageProcessor.detectDocumentCorners(workingOrig)
+                        val isFull = corners[0].x <= 0.02f && corners[0].y <= 0.02f &&
+                            corners[2].x >= 0.98f && corners[2].y >= 0.98f
+                        if (!isFull) {
+                            val cropped = ImageProcessor.perspectiveCrop(workingOrig, corners)
+                            if (cropped != workingOrig) {
+                                workingOrig.recycle()
+                                workingOrig = cropped
+                                origModified = true
+                            }
+                        }
+                    }
                     val newFilter = filter ?: page.filter
                     val newRot = (page.rotation + rotateDelta) % 360
+                    val newSharp = if (cleanBlur) maxOf(page.sharpness, 0.72f) else page.sharpness
                     val processed = ImageProcessor.applyTransformAndFilter(
-                        workingOrig, newFilter, newRot, page.brightness, page.contrast
+                        workingOrig, newFilter, newRot, page.brightness, page.contrast, newSharp
                     )
-                    val newOrigFile = if (autoTrim) {
-                        repo.newPageFile(docId, page.id, "orig_t_${System.currentTimeMillis()}").also {
+                    val newOrigFile = if (origModified) {
+                        repo.newPageFile(docId, page.id, "orig_b_${System.currentTimeMillis()}").also {
                             ImageProcessor.saveJpeg(workingOrig, it, 95)
                         }
                     } else null
@@ -1172,7 +1203,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         originalPath = newOrigFile?.absolutePath ?: page.originalPath,
                         processedPath = newProcFile.absolutePath,
                         filter = newFilter,
-                        rotation = newRot
+                        rotation = newRot,
+                        sharpness = newSharp
                     )
                 }
                 persistDocs(_state.value.documents.map {
@@ -1298,12 +1330,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removePortraitBg(item: PassportPhotoItem, onReady: (String) -> Unit) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Removing background offline…") }
+            _state.update { it.copy(isBusy = true, busyMessage = "Removing background (${item.cutoutMode}) offline…") }
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val src = ImageProcessor.decodeSampled(item.originalPath, 2200)
                         ?: error("Photo missing")
-                    val cutout = BgRemover.removeBackgroundToTransparent(src)
+                    val mode = BgRemover.CutoutMode.fromId(item.cutoutMode)
+                    val cutout = BgRemover.removeBackgroundToTransparent(src, mode)
                     src.recycle()
                     val dest = File(repo.cameraCacheDir, "cut_${item.id}_${System.currentTimeMillis()}.png")
                     ImageProcessor.savePng(cutout, dest)
@@ -1314,7 +1347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             res.onSuccess { path ->
                 onReady(path)
-                toast("Background removed!")
+                toast("Background removed (${item.cutoutMode})!")
             }.onFailure { err ->
                 toast("BG removal failed: ${err.localizedMessage ?: "error"}")
             }

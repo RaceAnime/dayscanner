@@ -11,7 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,6 +67,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,6 +88,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dayscanner.app.engine.CutGuideStyle
+import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.engine.PassportPaper
 import com.dayscanner.app.engine.PassportPhotoItem
 import com.dayscanner.app.engine.PassportPreset
@@ -168,13 +170,17 @@ fun PassportStudioScreen(
         PassportPhotoEditorView(
             item = editingItem,
             onBack = { editingId = null },
-            onUpdate = { updated -> updateItem(editingItem.id) { updated } },
+            onUpdate = { transform -> updateItem(editingItem.id, transform) },
             onRemoveBg = {
-                onRemoveBackground(editingItem) { cutoutPath ->
+                val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
+                onRemoveBackground(latest) { cutoutPath ->
                     updateItem(editingItem.id) { it.copy(cutoutPath = cutoutPath, useCutout = true) }
                 }
             },
-            onSavePortrait = { onSavePortraitToGallery(editingItem) }
+            onSavePortrait = {
+                val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
+                onSavePortraitToGallery(latest)
+            }
         )
         return
     }
@@ -592,7 +598,7 @@ fun PassportStudioScreen(
 private fun PassportPhotoEditorView(
     item: PassportPhotoItem,
     onBack: () -> Unit,
-    onUpdate: (PassportPhotoItem) -> Unit,
+    onUpdate: ((PassportPhotoItem) -> PassportPhotoItem) -> Unit,
     onRemoveBg: () -> Unit,
     onSavePortrait: () -> Unit
 ) {
@@ -600,7 +606,23 @@ private fun PassportPhotoEditorView(
     var showOriginal by remember { mutableStateOf(false) }
     var wText by remember(item.widthMm) { mutableStateOf(item.widthMm.roundToInt().toString()) }
     var hText by remember(item.heightMm) { mutableStateOf(item.heightMm.roundToInt().toString()) }
+    val latestOnUpdate by rememberUpdatedState(onUpdate)
     val aspect = (item.widthMm / item.heightMm).coerceIn(0.45f, 2.2f)
+
+    val blurScore = remember(item.originalPath, item.sharpness) {
+        val base = ImageProcessor.decodeSampled(item.originalPath, 420)
+        val sc = if (base != null) {
+            val s = if (item.sharpness > 0.02f) {
+                val cleaned = ImageProcessor.deblurAndClean(base, item.sharpness, denoise = true)
+                val v = ImageProcessor.blurScore(cleaned)
+                if (cleaned !== base) cleaned.recycle()
+                v
+            } else ImageProcessor.blurScore(base)
+            base.recycle()
+            s
+        } else 50f
+        sc
+    }
 
     val preview = remember(
         item.originalPath, item.cutoutPath, item.useCutout, item.bgColor,
@@ -633,32 +655,32 @@ private fun PassportPhotoEditorView(
 
         Spacer(Modifier.height(10.dp))
 
-        // Live preview with dashed face-alignment oval + drag to pan
+        // Live preview with dashed face-alignment oval + atomic drag-to-pan & pinch-to-zoom (zero state resets!)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp),
+                .height(288.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .height(250.dp)
+                    .height(276.dp)
                     .aspectRatio(aspect)
                     .shadow(10.dp, RoundedCornerShape(10.dp))
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color.White)
                     .onSizeChanged { boxSize = it }
-                    .pointerInput(item.id, boxSize) {
-                        detectDragGestures { change, drag ->
-                            change.consume()
+                    .pointerInput(item.id) {
+                        detectTransformGestures { _, pan, gestureZoom, _ ->
                             val bw = boxSize.width.coerceAtLeast(1).toFloat()
                             val bh = boxSize.height.coerceAtLeast(1).toFloat()
-                            onUpdate(
-                                item.copy(
-                                    panX = (item.panX + drag.x / bw).coerceIn(-0.6f, 0.6f),
-                                    panY = (item.panY + drag.y / bh).coerceIn(-0.6f, 0.6f)
+                            latestOnUpdate { cur ->
+                                cur.copy(
+                                    zoom = (cur.zoom * gestureZoom).coerceIn(0.7f, 2.8f),
+                                    panX = (cur.panX + pan.x / bw).coerceIn(-0.65f, 0.65f),
+                                    panY = (cur.panY + pan.y / bh).coerceIn(-0.65f, 0.65f)
                                 )
-                            )
+                            }
                         }
                     }
             ) {
@@ -691,7 +713,7 @@ private fun PassportPhotoEditorView(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Background removal & color swap
+            // Background removal & edge tightness mode + color swap
             GlassCard(shape = RoundedCornerShape(20.dp), strong = true, contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -703,16 +725,24 @@ private fun PassportPhotoEditorView(
                             onClick = onRemoveBg
                         )
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Edge:", style = MaterialTheme.typography.labelLarge, color = DayColors.InkMuted)
+                        listOf("soft" to "Soft", "auto" to "Auto", "tight" to "Tight").forEach { (id, label) ->
+                            GlassChip(label, selected = item.cutoutMode == id) {
+                                onUpdate { it.copy(cutoutMode = id) }
+                            }
+                        }
+                    }
                     if (item.cutoutPath != null) {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Text("Use removed background", modifier = Modifier.weight(1f))
-                            Switch(checked = item.useCutout, onCheckedChange = { onUpdate(item.copy(useCutout = it)) })
+                            Switch(checked = item.useCutout, onCheckedChange = { v -> onUpdate { it.copy(useCutout = v) } })
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         BG_SWATCHES.forEach { (colorInt, lbl) ->
                             val sel = item.bgColor == colorInt
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { onUpdate(item.copy(bgColor = colorInt)) }) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { onUpdate { it.copy(bgColor = colorInt) } }) {
                                 Box(
                                     modifier = Modifier
                                         .size(34.dp)
@@ -732,22 +762,36 @@ private fun PassportPhotoEditorView(
                 }
             }
 
-            // Image Enhancement (Auto Enhance, Sharpness, Contrast, Brightness, Color, Warmth, Before/After!)
+            // Image Enhancement & Blurry Photo Cleaner
             GlassCard(shape = RoundedCornerShape(20.dp), strong = true, contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val sharpLabel = when {
+                        blurScore < 14f -> "Blurry"
+                        blurScore < 32f -> "Soft"
+                        else -> "Sharp"
+                    }
+                    val sharpColor = when {
+                        blurScore < 14f -> DayColors.Danger
+                        blurScore < 32f -> Color(0xFFD97706)
+                        else -> DayColors.Success
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        Text("Image Enhancement", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        Text("Enhancement", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        Text("$sharpLabel (${blurScore.roundToInt()})", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = sharpColor)
                         GlassChip(if (showOriginal) "Original" else "Compare", selected = showOriginal) {
                             showOriginal = !showOriginal
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        GlassChip("Clean Blur", selected = item.sharpness >= 0.5f, icon = Icons.Rounded.AutoFixHigh) {
+                            onUpdate { it.copy(sharpness = if (it.sharpness >= 0.5f) 0f else 0.72f) }
+                        }
                         GlassChip("Auto Enhance", selected = item.autoEnhance, icon = Icons.Rounded.AutoFixHigh) {
-                            onUpdate(item.copy(autoEnhance = !item.autoEnhance))
+                            onUpdate { it.copy(autoEnhance = !it.autoEnhance) }
                         }
                         GlassChip("Reset Tone", selected = false) {
-                            onUpdate(
-                                item.copy(
+                            onUpdate {
+                                it.copy(
                                     autoEnhance = false,
                                     brightness = 0f,
                                     contrast = 1f,
@@ -755,44 +799,50 @@ private fun PassportPhotoEditorView(
                                     warmth = 0f,
                                     sharpness = 0f
                                 )
-                            )
+                            }
                         }
                     }
-                    SliderRow("Sharp ${(item.sharpness * 100).roundToInt()}%", item.sharpness, 0f..1f) {
-                        onUpdate(item.copy(sharpness = it))
+                    SliderRow("Deblur ${(item.sharpness * 100).roundToInt()}%", item.sharpness, 0f..1f) { v ->
+                        onUpdate { it.copy(sharpness = v) }
                     }
-                    SliderRow("Contrast ${String.format("%.1f", item.contrast)}", item.contrast, 0.7f..1.5f) {
-                        onUpdate(item.copy(contrast = it))
+                    SliderRow("Contrast ${String.format("%.1f", item.contrast)}", item.contrast, 0.7f..1.5f) { v ->
+                        onUpdate { it.copy(contrast = v) }
                     }
-                    SliderRow("Bright ${item.brightness.roundToInt()}", item.brightness, -60f..60f) {
-                        onUpdate(item.copy(brightness = it))
+                    SliderRow("Bright ${item.brightness.roundToInt()}", item.brightness, -60f..60f) { v ->
+                        onUpdate { it.copy(brightness = v) }
                     }
-                    SliderRow("Color ${(item.saturation * 100).roundToInt()}%", item.saturation, 0f..1.8f) {
-                        onUpdate(item.copy(saturation = it))
+                    SliderRow("Color ${(item.saturation * 100).roundToInt()}%", item.saturation, 0f..1.8f) { v ->
+                        onUpdate { it.copy(saturation = v) }
                     }
-                    SliderRow("Warmth ${item.warmth.roundToInt()}", item.warmth, -30f..30f) {
-                        onUpdate(item.copy(warmth = it))
+                    SliderRow("Warmth ${item.warmth.roundToInt()}", item.warmth, -30f..30f) { v ->
+                        onUpdate { it.copy(warmth = v) }
                     }
                 }
             }
 
-            // Position, zoom, straighten & rotate
+            // Position, zoom, precision X/Y sliders, straighten & rotate
             GlassCard(shape = RoundedCornerShape(20.dp), strong = true, contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Position", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         GlassChip("Center", false) {
-                            onUpdate(item.copy(panX = 0f, panY = 0f, zoom = 1f, straightenDeg = 0f))
+                            onUpdate { it.copy(panX = 0f, panY = 0f, zoom = 1f, straightenDeg = 0f) }
                         }
                         GlassChip("Rotate 90°", false, Icons.Rounded.RotateRight) {
-                            onUpdate(item.copy(rotationDeg = (item.rotationDeg + 90) % 360))
+                            onUpdate { it.copy(rotationDeg = (it.rotationDeg + 90) % 360) }
                         }
                     }
-                    SliderRow("Zoom ${(item.zoom * 100).roundToInt()}%", item.zoom, 0.7f..2.6f) {
-                        onUpdate(item.copy(zoom = it))
+                    SliderRow("Zoom ${(item.zoom * 100).roundToInt()}%", item.zoom, 0.7f..2.8f) { v ->
+                        onUpdate { it.copy(zoom = v) }
                     }
-                    SliderRow("Tilt ${item.straightenDeg.roundToInt()}°", item.straightenDeg, -15f..15f) {
-                        onUpdate(item.copy(straightenDeg = it))
+                    SliderRow("Move X ${(item.panX * 100).roundToInt()}%", item.panX, -0.65f..0.65f) { v ->
+                        onUpdate { it.copy(panX = v) }
+                    }
+                    SliderRow("Move Y ${(item.panY * 100).roundToInt()}%", item.panY, -0.65f..0.65f) { v ->
+                        onUpdate { it.copy(panY = v) }
+                    }
+                    SliderRow("Tilt ${item.straightenDeg.roundToInt()}°", item.straightenDeg, -15f..15f) { v ->
+                        onUpdate { it.copy(straightenDeg = v) }
                     }
                 }
             }
@@ -803,24 +853,24 @@ private fun PassportPhotoEditorView(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Photo Size (mm)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         GlassChip("Swap W↔H", false, Icons.Rounded.SwapHoriz) {
-                            onUpdate(item.copy(widthMm = item.heightMm, heightMm = item.widthMm, presetId = PassportPreset.CUSTOM.id))
+                            onUpdate { it.copy(widthMm = it.heightMm, heightMm = it.widthMm, presetId = PassportPreset.CUSTOM.id) }
                         }
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         PassportPreset.entries.filter { it != PassportPreset.CUSTOM }.forEach { preset ->
                             val sel = item.presetId == preset.id
                             GlassChip(preset.label, sel) {
-                                onUpdate(item.copy(widthMm = preset.widthMm, heightMm = preset.heightMm, presetId = preset.id))
+                                onUpdate { it.copy(widthMm = preset.widthMm, heightMm = preset.heightMm, presetId = preset.id) }
                             }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = wText,
-                            onValueChange = {
-                                wText = it
-                                it.toFloatOrNull()?.takeIf { v -> v in 10f..180f }?.let { v ->
-                                    onUpdate(item.copy(widthMm = v, presetId = PassportPreset.CUSTOM.id))
+                            onValueChange = { s ->
+                                wText = s
+                                s.toFloatOrNull()?.takeIf { v -> v in 10f..180f }?.let { v ->
+                                    onUpdate { it.copy(widthMm = v, presetId = PassportPreset.CUSTOM.id) }
                                 }
                             },
                             label = { Text("Width (mm)") },
@@ -829,10 +879,10 @@ private fun PassportPhotoEditorView(
                         )
                         OutlinedTextField(
                             value = hText,
-                            onValueChange = {
-                                hText = it
-                                it.toFloatOrNull()?.takeIf { v -> v in 10f..250f }?.let { v ->
-                                    onUpdate(item.copy(heightMm = v, presetId = PassportPreset.CUSTOM.id))
+                            onValueChange = { s ->
+                                hText = s
+                                s.toFloatOrNull()?.takeIf { v -> v in 10f..250f }?.let { v ->
+                                    onUpdate { it.copy(heightMm = v, presetId = PassportPreset.CUSTOM.id) }
                                 }
                             },
                             label = { Text("Height (mm)") },

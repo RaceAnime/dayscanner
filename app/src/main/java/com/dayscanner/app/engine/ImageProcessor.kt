@@ -19,6 +19,7 @@ import com.dayscanner.app.data.DocFilter
 import com.dayscanner.app.data.PageSizePreset
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -99,7 +100,8 @@ object ImageProcessor {
         filter: DocFilter,
         rotationDeg: Int = 0,
         brightness: Float = 0f,
-        contrast: Float = 1f
+        contrast: Float = 1f,
+        sharpness: Float = 0f
     ): Bitmap {
         var working = if (rotationDeg % 360 != 0) {
             val m = Matrix().apply { postRotate((rotationDeg % 360).toFloat()) }
@@ -125,7 +127,265 @@ object ImageProcessor {
             if (next != working) working.recycle()
             working = next
         }
+
+        if (sharpness > 0.02f) {
+            val clean = deblurAndClean(working, strength = sharpness.coerceIn(0f, 1f), denoise = true)
+            if (clean != working) working.recycle()
+            working = clean
+        }
         return working
+    }
+
+    /**
+     * Laplacian-variance sharpness estimator (0..100+):
+     *   < 14 = Blurry · 14..32 = Soft · > 32 = Sharp
+     */
+    fun blurScore(src: Bitmap): Float {
+        val maxSide = 280
+        val scale = min(1f, maxSide.toFloat() / max(1, max(src.width, src.height)))
+        val w = max(8, (src.width * scale).roundToInt())
+        val h = max(8, (src.height * scale).roundToInt())
+        val small = if (scale < 1f) Bitmap.createScaledBitmap(src, w, h, true) else src
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== src) small.recycle()
+
+        val gray = IntArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            gray[i] = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+        }
+        var sum = 0.0
+        var sumSq = 0.0
+        var count = 0
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val lap = (gray[row - w + x] + gray[row + w + x] + gray[row + x - 1] + gray[row + x + 1] - 4 * gray[row + x]).toDouble()
+                sum += lap
+                sumSq += lap * lap
+                count++
+            }
+        }
+        if (count == 0) return 0f
+        val mean = sum / count
+        val variance = (sumSq / count) - (mean * mean)
+        return (variance / 14.0).toFloat().coerceIn(0f, 100f)
+    }
+
+    /**
+     * Blurry Photo Cleaner / Multi-Scale Deblur Engine (100% offline, preserves alpha):
+     *  1. Optional light edge-preserving denoise (suppresses JPEG grain/noise so edges sharpen cleanly)
+     *  2. Dual-scale unsharp mask (fine 1px + medium 2px detail boost) with soft halo clamping
+     */
+    fun deblurAndClean(src: Bitmap, strength: Float = 0.65f, denoise: Boolean = true): Bitmap {
+        val w = src.width
+        val h = src.height
+        val s = strength.coerceIn(0f, 1f)
+        if (w < 5 || h < 5 || s <= 0.01f) return src.copy(Bitmap.Config.ARGB_8888, false)
+
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+
+        val work = if (denoise) {
+            val sm = IntArray(w * h)
+            val thr = 22
+            for (y in 0 until h) {
+                val r0 = y * w
+                val ru = max(0, y - 1) * w
+                val rd = min(h - 1, y + 1) * w
+                for (x in 0 until w) {
+                    val c = px[r0 + x]
+                    val a = (c ushr 24) and 0xFF
+                    if (a < 4) { sm[r0 + x] = 0; continue }
+                    val cr = (c shr 16) and 0xFF
+                    val cg = (c shr 8) and 0xFF
+                    val cb = c and 0xFF
+                    var sr = cr * 2; var sg = cg * 2; var sb = cb * 2; var wt = 2
+                    val lx = max(0, x - 1); val rx = min(w - 1, x + 1)
+                    val nbs = intArrayOf(px[ru + x], px[rd + x], px[r0 + lx], px[r0 + rx])
+                    for (nb in nbs) {
+                        val nr = (nb shr 16) and 0xFF
+                        val ng = (nb shr 8) and 0xFF
+                        val nbB = nb and 0xFF
+                        if (abs(nr - cr) + abs(ng - cg) + abs(nbB - cb) < thr * 3) {
+                            sr += nr; sg += ng; sb += nbB; wt++
+                        }
+                    }
+                    sm[r0 + x] = (a shl 24) or ((sr / wt) shl 16) or ((sg / wt) shl 8) or (sb / wt)
+                }
+            }
+            sm
+        } else px
+
+        val out = IntArray(w * h)
+        val fineAmt = s * 1.15f
+        val wideAmt = s * 0.55f
+        for (y in 0 until h) {
+            val r0 = y * w
+            val ru1 = max(0, y - 1) * w
+            val rd1 = min(h - 1, y + 1) * w
+            val ru2 = max(0, y - 2) * w
+            val rd2 = min(h - 1, y + 2) * w
+            for (x in 0 until w) {
+                val c = work[r0 + x]
+                val a = (c ushr 24) and 0xFF
+                if (a < 4) { out[r0 + x] = 0; continue }
+                val cr = (c shr 16) and 0xFF
+                val cg = (c shr 8) and 0xFF
+                val cb = c and 0xFF
+
+                val lx1 = max(0, x - 1); val rx1 = min(w - 1, x + 1)
+                val lx2 = max(0, x - 2); val rx2 = min(w - 1, x + 2)
+
+                val n1a = work[ru1 + x]; val n1b = work[rd1 + x]; val n1c = work[r0 + lx1]; val n1d = work[r0 + rx1]
+                val b1r = (((n1a shr 16) and 0xFF) + ((n1b shr 16) and 0xFF) + ((n1c shr 16) and 0xFF) + ((n1d shr 16) and 0xFF)) * 0.25f
+                val b1g = (((n1a shr 8) and 0xFF) + ((n1b shr 8) and 0xFF) + ((n1c shr 8) and 0xFF) + ((n1d shr 8) and 0xFF)) * 0.25f
+                val b1b = ((n1a and 0xFF) + (n1b and 0xFF) + (n1c and 0xFF) + (n1d and 0xFF)) * 0.25f
+
+                val n2a = work[ru2 + x]; val n2b = work[rd2 + x]; val n2c = work[r0 + lx2]; val n2d = work[r0 + rx2]
+                val b2r = (((n2a shr 16) and 0xFF) + ((n2b shr 16) and 0xFF) + ((n2c shr 16) and 0xFF) + ((n2d shr 16) and 0xFF)) * 0.25f
+                val b2g = (((n2a shr 8) and 0xFF) + ((n2b shr 8) and 0xFF) + ((n2c shr 8) and 0xFF) + ((n2d shr 8) and 0xFF)) * 0.25f
+                val b2b = ((n2a and 0xFF) + (n2b and 0xFF) + (n2c and 0xFF) + (n2d and 0xFF)) * 0.25f
+
+                val dr = ((cr - b1r) * fineAmt + (cr - b2r) * wideAmt).coerceIn(-68f, 68f)
+                val dg = ((cg - b1g) * fineAmt + (cg - b2g) * wideAmt).coerceIn(-68f, 68f)
+                val db = ((cb - b1b) * fineAmt + (cb - b2b) * wideAmt).coerceIn(-68f, 68f)
+
+                val nr = (cr + dr).roundToInt().coerceIn(0, 255)
+                val ng = (cg + dg).roundToInt().coerceIn(0, 255)
+                val nb = (cb + db).roundToInt().coerceIn(0, 255)
+                out[r0 + x] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+        }
+        val res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        res.setPixels(out, 0, w, 0, 0, w, h)
+        return res
+    }
+
+    /**
+     * Offline automatic document corner detector (normalized 0..1 TL, TR, BR, BL):
+     *  - Samples median border background RGB from all 4 outer strips
+     *  - Detects real foreground document/card region on desks, dark frames, or tables
+     *  - Safely returns full frame (0.01..0.99) on already-clean white PDF pages so it
+     *    NEVER cuts into tables or margin text!
+     */
+    fun detectDocumentCorners(src: Bitmap): List<PointF> {
+        val full = listOf(
+            PointF(0.01f, 0.01f),
+            PointF(0.99f, 0.01f),
+            PointF(0.99f, 0.99f),
+            PointF(0.01f, 0.99f)
+        )
+        val maxSide = 260
+        val scale = min(1f, maxSide.toFloat() / max(1, max(src.width, src.height)))
+        val w = max(24, (src.width * scale).roundToInt())
+        val h = max(24, (src.height * scale).roundToInt())
+        val small = if (scale < 1f) Bitmap.createScaledBitmap(src, w, h, true) else src
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== src) small.recycle()
+
+        // 1. Sample outer border strips (median RGB + luminance variance)
+        val bRs = ArrayList<Int>(w * 2 + h * 2)
+        val bGs = ArrayList<Int>(w * 2 + h * 2)
+        val bBs = ArrayList<Int>(w * 2 + h * 2)
+        fun sample(x: Int, y: Int) {
+            val c = px[y * w + x]
+            bRs.add((c shr 16) and 0xFF)
+            bGs.add((c shr 8) and 0xFF)
+            bBs.add(c and 0xFF)
+        }
+        val strip = max(2, min(w, h) / 40)
+        for (x in 0 until w step 2) { sample(x, strip); sample(x, h - 1 - strip) }
+        for (y in 0 until h step 2) { sample(strip, y); sample(w - 1 - strip, y) }
+        bRs.sort(); bGs.sort(); bBs.sort()
+        val mid = bRs.size / 2
+        val bgR = bRs[mid]; val bgG = bGs[mid]; val bgB = bBs[mid]
+        val bgLum = (bgR * 77 + bgG * 150 + bgB * 29) shr 8
+
+        // If the outer frame is already bright clean white paper (e.g. imported PDF page!),
+        // return full-frame corners so we don't slice through content or tables!
+        if (bgLum > 225) {
+            val q1 = (bRs.size * 0.15).toInt()
+            val q3 = (bRs.size * 0.85).toInt()
+            val spread = (bRs[q3] - bRs[q1]) + (bGs[q3] - bGs[q1]) + (bBs[q3] - bBs[q1])
+            if (spread < 45) return full
+        }
+
+        // 2. Build foreground mask of pixels distinct from outer border color
+        val fg = BooleanArray(w * h)
+        var fgCount = 0
+        val colorDistThr = 38
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val c = px[row + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val dist = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+                val lum = (r * 77 + g * 150 + b * 29) shr 8
+                val isPaperOverDark = bgLum < 120 && lum > bgLum + 48
+                if (dist > colorDistThr * 2 || isPaperOverDark) {
+                    fg[row + x] = true
+                    fgCount++
+                }
+            }
+        }
+        val ratio = fgCount.toFloat() / (w * h)
+        if (ratio < 0.16f || ratio > 0.94f) return full
+
+        // 3. Extract largest connected component so desk clutter doesn't skew corners
+        val labels = IntArray(w * h)
+        val queue = java.util.ArrayDeque<Int>()
+        var curLbl = 0; var bestLbl = 0; var bestSz = 0
+        for (i in fg.indices) {
+            if (!fg[i] || labels[i] != 0) continue
+            curLbl++; var sz = 0
+            labels[i] = curLbl; queue.add(i)
+            while (queue.isNotEmpty()) {
+                val p = queue.removeFirst(); sz++
+                val pxX = p % w; val pxY = p / w
+                if (pxX > 0 && fg[p - 1] && labels[p - 1] == 0) { labels[p - 1] = curLbl; queue.add(p - 1) }
+                if (pxX + 1 < w && fg[p + 1] && labels[p + 1] == 0) { labels[p + 1] = curLbl; queue.add(p + 1) }
+                if (pxY > 0 && fg[p - w] && labels[p - w] == 0) { labels[p - w] = curLbl; queue.add(p - w) }
+                if (pxY + 1 < h && fg[p + w] && labels[p + w] == 0) { labels[p + w] = curLbl; queue.add(p + w) }
+            }
+            if (sz > bestSz) { bestSz = sz; bestLbl = curLbl }
+        }
+        if (bestLbl == 0 || bestSz < (w * h) * 0.16f) return full
+
+        // 4. Find extreme quad corners using diagonal sums/diffs (TL, TR, BR, BL)
+        var minSum = Int.MAX_VALUE; var tlX = 0; var tlY = 0
+        var maxSum = Int.MIN_VALUE; var brX = w - 1; var brY = h - 1
+        var maxDiff = Int.MIN_VALUE; var trX = w - 1; var trY = 0
+        var minDiff = Int.MAX_VALUE; var blX = 0; var blY = h - 1
+
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                if (labels[row + x] != bestLbl) continue
+                val s = x + y
+                val d = x - y
+                if (s < minSum) { minSum = s; tlX = x; tlY = y }
+                if (s > maxSum) { maxSum = s; brX = x; brY = y }
+                if (d > maxDiff) { maxDiff = d; trX = x; trY = y }
+                if (d < minDiff) { minDiff = d; blX = x; blY = y }
+            }
+        }
+
+        // Reject degenerate / tiny quads
+        val widthOk = (trX - tlX) > w * 0.28f && (brX - blX) > w * 0.28f
+        val heightOk = (blY - tlY) > h * 0.28f && (brY - trY) > h * 0.28f
+        if (!widthOk || !heightOk) return full
+
+        return listOf(
+            PointF((tlX.toFloat() / (w - 1)).coerceIn(0f, 0.9f), (tlY.toFloat() / (h - 1)).coerceIn(0f, 0.9f)),
+            PointF((trX.toFloat() / (w - 1)).coerceIn(0.1f, 1f), (trY.toFloat() / (h - 1)).coerceIn(0f, 0.9f)),
+            PointF((brX.toFloat() / (w - 1)).coerceIn(0.1f, 1f), (brY.toFloat() / (h - 1)).coerceIn(0.1f, 1f)),
+            PointF((blX.toFloat() / (w - 1)).coerceIn(0f, 0.9f), (blY.toFloat() / (h - 1)).coerceIn(0.1f, 1f))
+        )
     }
 
     private fun applyColorMatrix(
@@ -309,13 +569,13 @@ object ImageProcessor {
             while (x < w) {
                 val c = pixels[y * w + x]
                 val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
-                if (lum < 28) dark++
+                if (lum < 32) dark++
                 if (lum < minL) minL = lum
                 if (lum > maxL) maxL = lum
                 total++
                 x += step
             }
-            return (dark.toFloat() / total > 0.90f) || (maxL - minL < 10 && minL < 40)
+            return (dark.toFloat() / total > 0.88f) || (maxL - minL < 8 && minL < 180)
         }
 
         fun isBorderCol(x: Int, yStart: Int, yEnd: Int): Boolean {
@@ -328,13 +588,13 @@ object ImageProcessor {
             while (y < yEnd) {
                 val c = pixels[y * w + x]
                 val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
-                if (lum < 28) dark++
+                if (lum < 32) dark++
                 if (lum < minL) minL = lum
                 if (lum > maxL) maxL = lum
                 total++
                 y += step
             }
-            return total > 0 && ((dark.toFloat() / total > 0.90f) || (maxL - minL < 10 && minL < 40))
+            return total > 0 && ((dark.toFloat() / total > 0.88f) || (maxL - minL < 8 && minL < 180))
         }
 
         var top = 0

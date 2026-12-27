@@ -377,8 +377,8 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                                 vm.transferPagesToDoc(doc.id, ids, targetId, newTitle, move)
                             },
                             onSplitOddEven = { rev, action -> vm.splitDocOddEven(doc.id, rev, action) },
-                            onBatchTransform = { ids, flt, rot, trim ->
-                                vm.batchTransformPages(doc.id, ids, flt, rot, trim)
+                            onBatchTransform = { ids, flt, rot, trim, cleanBlur, autoCrop ->
+                                vm.batchTransformPages(doc.id, ids, flt, rot, trim, cleanBlur, autoCrop)
                             },
                             onOpenCollage = { paths ->
                                 vm.navigate(
@@ -418,18 +418,19 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                 }
                 is AppRoute.PageEditor -> {
                     val doc = state.documents.firstOrNull { it.id == r.docId }
-                    val page = doc?.pages?.firstOrNull { it.id == r.pageId }
-                    if (doc != null && page != null) {
+                    val initIdx = doc?.pages?.indexOfFirst { it.id == r.pageId } ?: -1
+                    if (doc != null && initIdx >= 0) {
                         PageEditorScreen(
-                            page = page,
+                            pages = doc.pages,
+                            initialPageIndex = initIdx,
                             onBack = { vm.navigate(AppRoute.DocDetail(doc.id)) },
-                            onSaveEdits = { filter, rot, bright, contrast ->
-                                vm.updatePageProcessing(doc.id, page.id, filter, rot, bright, contrast) {
-                                    vm.navigate(AppRoute.DocDetail(doc.id))
+                            onSaveEdits = { pageId, filter, rot, bright, contrast, sharp, closeAfter ->
+                                vm.updatePageProcessing(doc.id, pageId, filter, rot, bright, contrast, sharp) {
+                                    if (closeAfter) vm.navigate(AppRoute.DocDetail(doc.id))
                                 }
                             },
-                            onApplyCrop = { corners ->
-                                vm.applyPerspectiveCrop(doc.id, page.id, corners)
+                            onApplyCrop = { pageId, corners, rotDeg, onDone ->
+                                vm.applyPerspectiveCrop(doc.id, pageId, corners, rotDeg, onDone)
                             }
                         )
                     } else {

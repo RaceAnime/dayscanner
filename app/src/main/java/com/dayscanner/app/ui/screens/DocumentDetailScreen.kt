@@ -7,7 +7,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -77,6 +82,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,6 +103,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dayscanner.app.data.DocFilter
 import com.dayscanner.app.data.ScanDocument
+import com.dayscanner.app.engine.ImageProcessor
 import com.dayscanner.app.ui.components.GlassCard
 import com.dayscanner.app.ui.components.GlassChip
 import com.dayscanner.app.ui.components.GlassIconButton
@@ -124,7 +131,7 @@ fun DocumentDetailScreen(
     onShiftSelected: (Set<String>, String) -> Unit,
     onTransferPagesToDoc: (Set<String>, String?, String?, Boolean) -> Unit = { _, _, _, _ -> },
     onSplitOddEven: (Boolean, String) -> Unit,
-    onBatchTransform: (Set<String>, DocFilter?, Int, Boolean) -> Unit,
+    onBatchTransform: (Set<String>, DocFilter?, Int, Boolean, Boolean, Boolean) -> Unit,
     onOpenCollage: (List<String>) -> Unit,
     onRename: (String) -> Unit,
     onMoveFolder: (String) -> Unit,
@@ -166,6 +173,7 @@ fun DocumentDetailScreen(
     val currentIdx = pagerState.currentPage.coerceIn(0, (doc.pages.size - 1).coerceAtLeast(0))
     val currentPage = doc.pages.getOrNull(currentIdx)
     val allSelected = doc.pages.isNotEmpty() && selectedIds.size == doc.pages.size
+    var pageZoomActive by remember { mutableStateOf(false) }
 
     fun toggleSelect(pageId: String) {
         selectedIds = if (pageId in selectedIds) selectedIds - pageId else selectedIds + pageId
@@ -471,20 +479,75 @@ fun DocumentDetailScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { idx ->
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = !pageZoomActive,
+                    modifier = Modifier.fillMaxSize()
+                ) { idx ->
                     val page = doc.pages.getOrNull(idx)
                     val bmp = remember(page?.processedPath) {
                         page?.processedPath?.takeIf { File(it).exists() }?.let { path ->
-                            BitmapFactory.Options().apply { inSampleSize = 1 }.let {
-                                BitmapFactory.decodeFile(path, it)
-                            }
+                            ImageProcessor.decodeSampled(path, 2200)
                         }
+                    }
+                    var scale by remember(idx, page?.processedPath) { mutableFloatStateOf(1f) }
+                    var offset by remember(idx, page?.processedPath) { mutableStateOf(Offset.Zero) }
+                    if (idx == pagerState.currentPage) {
+                        pageZoomActive = scale > 1.05f
                     }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFFF6FAFB)),
+                            .background(Color(0xFFF6FAFB))
+                            .pointerInput(idx, page?.processedPath) {
+                                detectTapGestures(
+                                    onDoubleTap = { tapPos ->
+                                        if (scale > 1.05f) {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                            pageZoomActive = false
+                                        } else {
+                                            val newScale = 2.4f
+                                            val cx = size.width / 2f
+                                            val cy = size.height / 2f
+                                            val dx = (cx - tapPos.x) * (newScale - 1f)
+                                            val dy = (cy - tapPos.y) * (newScale - 1f)
+                                            val maxX = (size.width * (newScale - 1f)) / 2f
+                                            val maxY = (size.height * (newScale - 1f)) / 2f
+                                            scale = newScale
+                                            offset = Offset(dx.coerceIn(-maxX, maxX), dy.coerceIn(-maxY, maxY))
+                                            pageZoomActive = true
+                                        }
+                                    }
+                                )
+                            }
+                            .pointerInput(idx, page?.processedPath) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        val pointerCount = event.changes.count { it.pressed }
+                                        if (pointerCount >= 2 || scale > 1.05f) {
+                                            val nextScale = (scale * zoomChange).coerceIn(1f, 4.5f)
+                                            val maxX = (size.width * (nextScale - 1f)) / 2f
+                                            val maxY = (size.height * (nextScale - 1f)) / 2f
+                                            val nextOff = if (nextScale <= 1.02f) Offset.Zero else Offset(
+                                                (offset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                (offset.y + panChange.y).coerceIn(-maxY, maxY)
+                                            )
+                                            if (nextScale != scale || nextOff != offset) {
+                                                scale = nextScale
+                                                offset = nextOff
+                                                pageZoomActive = scale > 1.05f
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         if (bmp != null) {
@@ -492,8 +555,37 @@ fun DocumentDetailScreen(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = "Page ${idx + 1}",
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                        translationX = offset.x
+                                        translationY = offset.y
+                                    }
                             )
+                        }
+                        if (scale > 1.05f) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(DayColors.DeepTeal.copy(alpha = 0.82f))
+                                    .clickable {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                        pageZoomActive = false
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    "${String.format("%.1f", scale)}× · Reset",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -651,14 +743,25 @@ fun DocumentDetailScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Quick Fixes", style = MaterialTheme.typography.labelLarge, color = DayColors.CyanPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        GlassChip("Clean Blur", false, Icons.Rounded.AutoAwesome) {
+                            showBatchEdit = false
+                            onBatchTransform(selectedIds, null, 0, false, true, false)
+                        }
+                        GlassChip("Auto Crop", false, Icons.Rounded.Crop) {
+                            showBatchEdit = false
+                            onBatchTransform(selectedIds, null, 0, false, false, true)
+                        }
                         GlassChip("Rotate 90°", false, Icons.Rounded.RotateRight) {
                             showBatchEdit = false
-                            onBatchTransform(selectedIds, null, 90, false)
+                            onBatchTransform(selectedIds, null, 90, false, false, false)
                         }
                         GlassChip("Trim Bars", false, Icons.Rounded.Crop) {
                             showBatchEdit = false
-                            onBatchTransform(selectedIds, null, 0, true)
+                            onBatchTransform(selectedIds, null, 0, true, false, false)
                         }
                     }
                     Spacer(Modifier.height(4.dp))
@@ -668,7 +771,7 @@ fun DocumentDetailScreen(
                             row.forEach { flt ->
                                 GlassChip(flt.label, false) {
                                     showBatchEdit = false
-                                    onBatchTransform(selectedIds, flt, 0, false)
+                                    onBatchTransform(selectedIds, flt, 0, false, false, false)
                                 }
                             }
                         }

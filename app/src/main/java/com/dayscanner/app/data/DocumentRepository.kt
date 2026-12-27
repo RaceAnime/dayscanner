@@ -62,6 +62,7 @@ class DocumentRepository(private val context: Context) {
                                         rotation = p.optInt("rotation", 0),
                                         brightness = p.optDouble("brightness", 0.0).toFloat(),
                                         contrast = p.optDouble("contrast", 1.0).toFloat(),
+                                        sharpness = p.optDouble("sharpness", 0.0).toFloat(),
                                         ocrText = p.optString("ocrText", ""),
                                         createdAt = p.optLong("createdAt", System.currentTimeMillis())
                                     )
@@ -113,6 +114,7 @@ class DocumentRepository(private val context: Context) {
                 po.put("rotation", p.rotation)
                 po.put("brightness", p.brightness.toDouble())
                 po.put("contrast", p.contrast.toDouble())
+                po.put("sharpness", p.sharpness.toDouble())
                 po.put("ocrText", p.ocrText)
                 po.put("createdAt", p.createdAt)
                 pagesArr.put(po)

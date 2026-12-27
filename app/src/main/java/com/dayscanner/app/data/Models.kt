@@ -101,6 +101,7 @@ data class ScanPage(
     val rotation: Int = 0,
     val brightness: Float = 0f,   // -100..100
     val contrast: Float = 1f,     // 0.5..2.0
+    val sharpness: Float = 0f,    // 0..1 (blurry photo cleaner / deblur)
     val ocrText: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )

@@ -43,6 +43,7 @@ data class PassportPhotoItem(
     val originalPath: String,
     val cutoutPath: String? = null,
     val useCutout: Boolean = false,
+    val cutoutMode: String = "auto", // "soft", "auto", "tight"
     val bgColor: Int = Color.WHITE,
     val autoEnhance: Boolean = false,
     val brightness: Float = 0f,
