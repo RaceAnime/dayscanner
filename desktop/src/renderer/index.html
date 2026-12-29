@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob: file:; img-src 'self' data: blob: file:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self' blob: mediastream:; worker-src 'self' blob:;" />
+  <title>Dayscanner</title>
+  <link rel="stylesheet" href="styles/glass.css" />
+</head>
+<body>
+  <div class="ambient-bg">
+    <div class="bloom bloom-1"></div>
+    <div class="bloom bloom-2"></div>
+    <div class="bloom bloom-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Custom Frameless Desktop Titlebar -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <img src="../assets/dayscanner-icon.png" alt="Dayscanner" class="titlebar-icon" />
+        <span class="titlebar-title">Dayscanner</span>
+        <span class="offline-pill" title="Zero outbound network requests · 100% local processing">
+          <span class="offline-dot"></span> 100% Offline
+        </span>
+      </div>
+
+      <div class="titlebar-center">
+        <div class="global-search">
+          <span id="searchIcon"></span>
+          <input id="globalSearchInput" type="text" placeholder="Search scans, folders, OCR text..." />
+          <span class="search-kbd">Ctrl+K</span>
+        </div>
+      </div>
+
+      <div class="window-controls">
+        <button class="win-btn" id="btnWinMin" title="Minimize"></button>
+        <button class="win-btn" id="btnWinMax" title="Maximize"></button>
+        <button class="win-btn close" id="btnWinClose" title="Close"></button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <!-- Left Frosted Desktop Sidebar -->
+      <aside class="sidebar">
+        <div class="brand-card">
+          <img src="../assets/dayscanner-icon.png" alt="Dayscanner" />
+          <div>
+            <div class="brand-name">Dayscanner</div>
+            <div class="brand-sub">Desktop · v6.1.0</div>
+          </div>
+        </div>
+
+        <button class="btn btn-primary btn-lg" id="btnSidebarImport" style="width:100%;margin-bottom:10px;">
+          <span id="importBtnIcon"></span> Scan / Import
+        </button>
+
+        <div class="nav-section-label">Workspace</div>
+        <div id="navPrimary"></div>
+
+        <div class="nav-section-label">Studios &amp; Tools</div>
+        <div id="navStudios"></div>
+
+        <div class="nav-section-label">Folders</div>
+        <div id="navFolders"></div>
+
+        <div class="sidebar-spacer"></div>
+
+        <div class="storage-mini" id="sidebarStorage">
+          <div class="storage-mini-row"><span>Local Storage</span><span id="sidebarStorageVal">0 KB</span></div>
+          <div id="sidebarDownloadsHint" style="font-size:10px;opacity:0.85;">Saves to Downloads/Dayscanner</div>
+        </div>
+
+        <div class="sovereign-footer">
+          <img src="../assets/sovereign-symbol.png" alt="" />
+          <span>Great Love Sovereign</span>
+        </div>
+      </aside>
+
+      <!-- Main View Stage -->
+      <main class="stage" id="stage"></main>
+    </div>
+  </div>
+
+  <!-- Modal Root -->
+  <div id="modalRoot"></div>
+
+  <!-- Toast Root -->
+  <div class="toast-container" id="toastRoot"></div>
+
+  <script src="js/icons.js"></script>
+  <script src="js/image-engine.js"></script>
+  <script src="js/pdf-view.js"></script>
+  <script src="js/studios.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

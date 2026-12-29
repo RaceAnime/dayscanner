@@ -1,0 +1,129 @@
+{
+  "name": "dayscanner-desktop",
+  "productName": "Dayscanner",
+  "version": "6.1.0",
+  "description": "Modern light glassmorphic, 100% offline Windows x64/amd64 document scanner with OCR, PDF Toolkit, Passport Studio, ID Card & Collage, e-Signatures, File Converter & eBook Reader.",
+  "main": "src/main/main.js",
+  "author": "Great Love Sovereign",
+  "license": "MIT",
+  "homepage": "https://github.com/RaceAnime/dayscanner",
+  "scripts": {
+    "start": "electron .",
+    "postinstall": "node build/prepare-vendor.js",
+    "ico": "electron build/make-ico.js",
+    "dist": "electron-builder --win nsis portable msi --x64",
+    "dist:exe": "electron-builder --win nsis portable --x64",
+    "dist:msi": "electron-builder --win msi --x64"
+  },
+  "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/hin": "^1.0.0",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.1",
+    "marked": "^18.4.5",
+    "pdfjs-dist": "^4.10.38",
+    "tesseract.js": "^7.0.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "electron": "^35.7.5",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.dayscanner.desktop",
+    "productName": "Dayscanner",
+    "copyright": "Copyright © 2026 Great Love Sovereign · MIT License",
+    "artifactName": "${productName}-${version}-win-x64-${ext}.${ext}",
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "build/icon.png",
+      "build/icon.ico",
+      "package.json",
+      "!node_modules/@tesseract.js-data/**"
+    ],
+    "extraResources": [
+      {
+        "from": "node_modules/@tesseract.js-data/eng/4.0.0_best_int",
+        "to": "tessdata",
+        "filter": [
+          "*.traineddata*"
+        ]
+      },
+      {
+        "from": "node_modules/@tesseract.js-data/hin/4.0.0_best_int",
+        "to": "tessdata",
+        "filter": [
+          "*.traineddata*"
+        ]
+      },
+      {
+        "from": "node_modules/tesseract.js-core",
+        "to": "tesseract-core",
+        "filter": [
+          "*.wasm",
+          "*.js"
+        ]
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/tesseract.js/**",
+      "node_modules/tesseract.js-core/**",
+      "node_modules/pdfjs-dist/**"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "requestedExecutionLevel": "asInvoker",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "msi",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "${productName}-${version}-x64-amd64-Setup.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Dayscanner",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "uninstallDisplayName": "Dayscanner ${version} (x64/amd64)"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-x64-amd64-Portable.${ext}"
+    },
+    "msi": {
+      "artifactName": "${productName}-${version}-x64-amd64.${ext}",
+      "oneClick": false,
+      "perMachine": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Dayscanner",
+      "upgradeCode": "7A3C9B2E-4F1D-4E8A-9C6B-2D5E8F1A3B4C"
+    }
+  }
+}
