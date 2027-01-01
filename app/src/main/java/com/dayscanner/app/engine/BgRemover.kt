@@ -159,6 +159,20 @@ object BgRemover {
         val bgG = if (hasBgModel) { bgGs.sort(); bgGs[bgGs.size / 2] } else 255
         val bgB = if (hasBgModel) { bgBs.sort(); bgBs[bgBs.size / 2] } else 255
 
+        // Step 3b: Remove stuck/trapped white or gray background pockets near ears, hairline, neck & collar!
+        if (hasBgModel) {
+            clearTrappedBackgroundPockets(
+                mask = chokedMask,
+                rgb = srcPixels,
+                w = w,
+                h = h,
+                bgR = bgR,
+                bgG = bgG,
+                bgB = bgB,
+                despillStrength = mode.despillStrength
+            )
+        }
+
         // Step 4: Soft alpha ramp via smoothstep(low, high, m) — zero hard binary threshold!
         val alphaBuf = FloatArray(w * h)
         val rampSpan = (mode.high - mode.low).coerceAtLeast(0.14f)
@@ -195,7 +209,7 @@ object BgRemover {
         // Step 6: Inward color decontamination (despill) ONLY on semi-transparent boundary pixels
         //         (0.02 < alpha < 0.96). Interior opaque RGB pixels are copied BIT-FOR-BIT untouched!
         val outPixels = IntArray(w * h)
-        val searchR = if (w >= 1400) 4 else 3
+        val searchR = if (w >= 1400) 5 else 3
         for (y in 0 until h) {
             val rowOff = y * w
             for (x in 0 until w) {
@@ -298,6 +312,80 @@ object BgRemover {
             }
         }
         return dst
+    }
+
+    /**
+     * Removes trapped white/gray/wall background pockets clinging around ears, hair wisps,
+     * neck & collar using a soft color-distance flood from outer background pixels.
+     */
+    private fun clearTrappedBackgroundPockets(
+        mask: FloatArray,
+        rgb: IntArray,
+        w: Int,
+        h: Int,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int,
+        despillStrength: Float
+    ) {
+        val tol = 34f + despillStrength * 26f
+        val queue = ArrayDeque<Int>(w * 2)
+        val visited = BooleanArray(w * h)
+
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val idx = row + x
+                val isBorder = y == 0 || y == h - 1 || x == 0 || x == w - 1
+                if (mask[idx] < 0.08f && (isBorder || (x % 6 == 0 && y % 6 == 0))) {
+                    val px = rgb[idx]
+                    val dr = ((px shr 16) and 0xFF) - bgR
+                    val dg = ((px shr 8) and 0xFF) - bgG
+                    val db = (px and 0xFF) - bgB
+                    if (sqrt((dr * dr + dg * dg + db * db).toFloat()) < tol * 1.15f) {
+                        visited[idx] = true
+                        queue.add(idx)
+                    }
+                }
+            }
+        }
+
+        var ops = 0
+        val maxOps = (w * h) / 2
+        while (queue.isNotEmpty() && ops < maxOps) {
+            val p = queue.removeFirst()
+            ops++
+            val px = rgb[p]
+            val dr = ((px shr 16) and 0xFF) - bgR
+            val dg = ((px shr 8) and 0xFF) - bgG
+            val db = (px and 0xFF) - bgB
+            val dist = sqrt((dr * dr + dg * dg + db * db).toFloat())
+            val softFade = (dist / tol).coerceIn(0f, 1f)
+            if (mask[p] < 0.84f) mask[p] *= softFade * softFade
+
+            val x = p % w
+            val y = p / w
+            if (x > 0 && !visited[p - 1] && mask[p - 1] < 0.84f) {
+                val n = rgb[p - 1]
+                val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
+                if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p - 1] = true; queue.add(p - 1) }
+            }
+            if (x + 1 < w && !visited[p + 1] && mask[p + 1] < 0.84f) {
+                val n = rgb[p + 1]
+                val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
+                if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p + 1] = true; queue.add(p + 1) }
+            }
+            if (y > 0 && !visited[p - w] && mask[p - w] < 0.84f) {
+                val n = rgb[p - w]
+                val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
+                if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p - w] = true; queue.add(p - w) }
+            }
+            if (y + 1 < h && !visited[p + w] && mask[p + w] < 0.84f) {
+                val n = rgb[p + w]
+                val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
+                if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p + w] = true; queue.add(p + w) }
+            }
+        }
     }
 
     /**

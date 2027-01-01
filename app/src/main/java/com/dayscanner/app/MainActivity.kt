@@ -524,6 +524,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onImportPhotos = vm::copyPassportUris,
                         onRemoveBackground = vm::removePortraitBg,
                         onUpscalePhoto = vm::upscalePassportPhoto,
+                        onSaveCutoutBitmap = vm::saveCutoutBitmap,
                         onSavePortraitToGallery = { vm.savePortraitToGallery(it, false) },
                         onSaveTransparentPng = { vm.savePortraitToGallery(it, true) },
                         onExportSheet = vm::exportPassportSheet

@@ -1551,6 +1551,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveCutoutBitmap(itemId: String, bitmap: Bitmap, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Saving cutout touch-up…") }
+            val path = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dest = File(repo.cameraCacheDir, "cut_manual_${itemId}_${System.currentTimeMillis()}.png")
+                    ImageProcessor.savePng(bitmap, dest)
+                    dest.absolutePath
+                }.getOrNull()
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (path != null) {
+                onReady(path)
+                toast("Updated cutout!")
+            } else toast("Failed to save touch-up")
+        }
+    }
+
     fun upscalePassportPhoto(
         item: PassportPhotoItem,
         scale: Int,

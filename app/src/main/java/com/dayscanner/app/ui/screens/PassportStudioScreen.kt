@@ -11,7 +11,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -63,6 +66,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -113,6 +117,7 @@ private val BG_SWATCHES = listOf(
     AndroidColor.parseColor("#BAE6FD") to "Ice",
     AndroidColor.parseColor("#DC2626") to "Red",
     AndroidColor.parseColor("#E2E8F0") to "Gray",
+    AndroidColor.BLACK to "Black",
     AndroidColor.TRANSPARENT to "Clear"
 )
 
@@ -140,6 +145,7 @@ fun PassportStudioScreen(
     onImportPhotos: (List<Uri>, (List<String>) -> Unit) -> Unit,
     onRemoveBackground: (PassportPhotoItem, (String) -> Unit) -> Unit,
     onUpscalePhoto: (PassportPhotoItem, Int, Boolean, (String, String?) -> Unit) -> Unit = { _, _, _, _ -> },
+    onSaveCutoutBitmap: (String, Bitmap, (String) -> Unit) -> Unit = { _, _, _ -> },
     onSavePortraitToGallery: (PassportPhotoItem) -> Unit,
     onSaveTransparentPng: (PassportPhotoItem) -> Unit = {},
     onExportSheet: (List<PassportPhotoItem>, PassportSheetOptions, String) -> Unit
@@ -168,6 +174,23 @@ fun PassportStudioScreen(
     }
 
     val editingItem = items.firstOrNull { it.id == editingId }
+    var touchUpId by remember { mutableStateOf<String?>(null) }
+    val touchUpItem = items.firstOrNull { it.id == touchUpId }
+    if (touchUpItem != null && touchUpItem.cutoutPath != null) {
+        BgEraserTouchUpScreen(
+            originalPath = touchUpItem.originalPath,
+            cutoutPath = touchUpItem.cutoutPath,
+            initialBgColor = touchUpItem.bgColor,
+            onBack = { touchUpId = null },
+            onSave = { bmp, chosenBg ->
+                onSaveCutoutBitmap(touchUpItem.id, bmp) { savedPath ->
+                    updateItem(touchUpItem.id) { it.copy(cutoutPath = savedPath, useCutout = true, bgColor = chosenBg) }
+                    touchUpId = null
+                }
+            }
+        )
+        return
+    }
     if (editingItem != null) {
         PassportPhotoEditorView(
             item = editingItem,
@@ -179,6 +202,7 @@ fun PassportStudioScreen(
                     updateItem(editingItem.id) { it.copy(cutoutPath = cutoutPath, useCutout = true) }
                 }
             },
+            onOpenTouchUp = { touchUpId = editingItem.id },
             onUpscale = { scale, sharpen, onDone ->
                 val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
                 onUpscalePhoto(latest, scale, sharpen) { newOrig, newCut ->
@@ -621,12 +645,14 @@ private fun PassportPhotoEditorView(
     onBack: () -> Unit,
     onUpdate: ((PassportPhotoItem) -> PassportPhotoItem) -> Unit,
     onRemoveBg: () -> Unit,
+    onOpenTouchUp: () -> Unit = {},
     onUpscale: (Int, Boolean, () -> Unit) -> Unit = { _, _, _ -> },
     onSavePortrait: () -> Unit,
     onSaveNoBgPng: () -> Unit = {}
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var showOriginal by remember { mutableStateOf(false) }
+    var splitFrac by remember { mutableFloatStateOf(0.5f) }
     var upscaleScale by remember { mutableIntStateOf(2) }
     var upscaleSharpen by remember { mutableStateOf(true) }
     var prevOrigPath by remember { mutableStateOf<String?>(null) }
@@ -651,17 +677,29 @@ private fun PassportPhotoEditorView(
         sc
     }
 
+    val originalPreview = remember(
+        showOriginal, item.originalPath, item.zoom, item.panX, item.panY,
+        item.rotationDeg, item.straightenDeg, item.widthMm, item.heightMm
+    ) {
+        if (!showOriginal) null
+        else PassportSheetRenderer.renderCroppedPortrait(
+            item = item,
+            targetW = 720,
+            targetH = (720 / aspect).roundToInt().coerceIn(360, 1200),
+            showOriginalOnly = true
+        )
+    }
     val preview = remember(
         item.originalPath, item.cutoutPath, item.useCutout, item.bgColor,
         item.autoEnhance, item.brightness, item.contrast, item.saturation,
         item.warmth, item.sharpness, item.zoom, item.panX, item.panY,
-        item.rotationDeg, item.straightenDeg, item.widthMm, item.heightMm, showOriginal
+        item.rotationDeg, item.straightenDeg, item.widthMm, item.heightMm
     ) {
         PassportSheetRenderer.renderCroppedPortrait(
             item = item,
             targetW = 720,
             targetH = (720 / aspect).roundToInt().coerceIn(360, 1200),
-            showOriginalOnly = showOriginal
+            showOriginalOnly = false
         )
     }
 
@@ -714,7 +752,38 @@ private fun PassportPhotoEditorView(
                 if (preview != null) {
                     Image(bitmap = preview.asImageBitmap(), contentDescription = null, contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
                 }
-                // Dashed face alignment oval + crosshair
+                // Draggable vertical Before / After split curtain when Compare is active!
+                if (showOriginal && originalPreview != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .drawWithContent {
+                                clipRect(right = size.width * splitFrac) {
+                                    this@drawWithContent.drawContent()
+                                }
+                            }
+                    ) {
+                        Image(bitmap = originalPreview.asImageBitmap(), contentDescription = "Before", contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
+                    }
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectHorizontalDragGestures { change, _ ->
+                                    change.consume()
+                                    val bw = size.width.coerceAtLeast(1).toFloat()
+                                    splitFrac = (change.position.x / bw).coerceIn(0.05f, 0.95f)
+                                }
+                            }
+                    ) {
+                        val sx = size.width * splitFrac
+                        drawLine(Color.White, Offset(sx, 0f), Offset(sx, size.height), strokeWidth = 4f)
+                        drawLine(DayColors.CyanPrimary, Offset(sx, 0f), Offset(sx, size.height), strokeWidth = 2f)
+                        drawCircle(Color.White, radius = 16f, center = Offset(sx, size.height / 2f))
+                        drawCircle(DayColors.CyanPrimary, radius = 13f, center = Offset(sx, size.height / 2f), style = Stroke(width = 3f))
+                    }
+                }
+                // Dashed face alignment oval + crosshair (preview-only UI guide, never exported!)
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
                     val guideColor = DayColors.CyanPrimary.copy(alpha = 0.72f)
@@ -765,12 +834,15 @@ private fun PassportPhotoEditorView(
                             Text("Use removed background", modifier = Modifier.weight(1f))
                             Switch(checked = item.useCutout, onCheckedChange = { v -> onUpdate { it.copy(useCutout = v) } })
                         }
-                        CyanGradientButton(
-                            text = "Save Backgroundless PNG",
-                            icon = Icons.Rounded.Download,
-                            modifier = Modifier.fillMaxWidth().height(40.dp),
-                            onClick = onSaveNoBgPng
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            GlassChip("Manual Touch-Up", false, Icons.Rounded.Edit) { onOpenTouchUp() }
+                            CyanGradientButton(
+                                text = "Save No-BG PNG",
+                                icon = Icons.Rounded.Download,
+                                modifier = Modifier.weight(1f).height(40.dp),
+                                onClick = onSaveNoBgPng
+                            )
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         BG_SWATCHES.forEach { (colorInt, lbl) ->
