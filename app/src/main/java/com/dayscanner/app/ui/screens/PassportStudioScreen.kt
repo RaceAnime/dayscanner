@@ -141,6 +141,7 @@ fun PassportStudioScreen(
     onRemoveBackground: (PassportPhotoItem, (String) -> Unit) -> Unit,
     onUpscalePhoto: (PassportPhotoItem, Int, Boolean, (String, String?) -> Unit) -> Unit = { _, _, _, _ -> },
     onSavePortraitToGallery: (PassportPhotoItem) -> Unit,
+    onSaveTransparentPng: (PassportPhotoItem) -> Unit = {},
     onExportSheet: (List<PassportPhotoItem>, PassportSheetOptions, String) -> Unit
 ) {
     var tab by remember { mutableStateOf(PassportTab.PHOTOS) }
@@ -188,6 +189,10 @@ fun PassportStudioScreen(
             onSavePortrait = {
                 val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
                 onSavePortraitToGallery(latest)
+            },
+            onSaveNoBgPng = {
+                val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
+                onSaveTransparentPng(latest)
             }
         )
         return
@@ -375,8 +380,15 @@ fun PassportStudioScreen(
                                                 if (item.copies < 60) updateItem(item.id) { it.copy(copies = it.copies + 1) }
                                             }
                                         }
-                                        GlassChip("Save HD", false, Icons.Rounded.SaveAlt) {
-                                            onSavePortraitToGallery(item)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (item.cutoutPath != null) {
+                                                GlassChip("No-BG PNG", false, Icons.Rounded.Download) {
+                                                    onSaveTransparentPng(item)
+                                                }
+                                            }
+                                            GlassChip("Save HD", false, Icons.Rounded.SaveAlt) {
+                                                onSavePortraitToGallery(item)
+                                            }
                                         }
                                     }
                                 }
@@ -610,7 +622,8 @@ private fun PassportPhotoEditorView(
     onUpdate: ((PassportPhotoItem) -> PassportPhotoItem) -> Unit,
     onRemoveBg: () -> Unit,
     onUpscale: (Int, Boolean, () -> Unit) -> Unit = { _, _, _ -> },
-    onSavePortrait: () -> Unit
+    onSavePortrait: () -> Unit,
+    onSaveNoBgPng: () -> Unit = {}
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var showOriginal by remember { mutableStateOf(false) }
@@ -752,6 +765,12 @@ private fun PassportPhotoEditorView(
                             Text("Use removed background", modifier = Modifier.weight(1f))
                             Switch(checked = item.useCutout, onCheckedChange = { v -> onUpdate { it.copy(useCutout = v) } })
                         }
+                        CyanGradientButton(
+                            text = "Save Backgroundless PNG",
+                            icon = Icons.Rounded.Download,
+                            modifier = Modifier.fillMaxWidth().height(40.dp),
+                            onClick = onSaveNoBgPng
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         BG_SWATCHES.forEach { (colorInt, lbl) ->

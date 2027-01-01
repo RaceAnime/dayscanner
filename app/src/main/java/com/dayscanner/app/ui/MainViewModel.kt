@@ -1627,23 +1627,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun savePortraitToGallery(item: PassportPhotoItem) {
+    fun savePortraitToGallery(item: PassportPhotoItem, forceTransparentPng: Boolean = false) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Saving HD portrait…") }
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    busyMessage = if (forceTransparentPng) "Saving transparent PNG (no BG)…" else "Saving HD portrait…"
+                )
+            }
             val ok = withContext(Dispatchers.IO) {
                 val tw = 1200
                 val th = ((item.heightMm / item.widthMm) * tw).toInt().coerceIn(600, 1800)
-                val bmp = PassportSheetRenderer.renderCroppedPortrait(item, tw, th) ?: return@withContext false
-                val isClear = item.bgColor == android.graphics.Color.TRANSPARENT && item.useCutout
+                val effective = if (forceTransparentPng) {
+                    if (item.cutoutPath == null) return@withContext false
+                    item.copy(useCutout = true, bgColor = android.graphics.Color.TRANSPARENT)
+                } else item
+                val isClear = effective.bgColor == android.graphics.Color.TRANSPARENT && effective.useCutout && effective.cutoutPath != null
+                // When saving backgroundless PNG directly, preserve the FULL cutout resolution without white fill!
+                val bmp = if (forceTransparentPng && effective.cutoutPath != null) {
+                    val raw = ImageProcessor.decodeSampled(effective.cutoutPath, 3600) ?: return@withContext false
+                    val out = BgRemover.composeEnhanced(
+                        src = raw,
+                        bgColor = android.graphics.Color.TRANSPARENT,
+                        autoEnhance = effective.autoEnhance,
+                        brightness = effective.brightness,
+                        contrast = effective.contrast,
+                        saturation = effective.saturation,
+                        warmth = effective.warmth,
+                        sharpness = effective.sharpness
+                    )
+                    if (out !== raw) raw.recycle()
+                    out
+                } else {
+                    PassportSheetRenderer.renderCroppedPortrait(effective, tw, th) ?: return@withContext false
+                }
                 val ext = if (isClear) "png" else "jpg"
                 val mime = if (isClear) "image/png" else "image/jpeg"
-                val tmp = File(repo.exportsDir, "Passport_${System.currentTimeMillis()}.$ext")
+                val prefix = if (isClear) "Cutout_NoBG" else "Passport"
+                val tmp = File(repo.exportsDir, "${prefix}_${System.currentTimeMillis()}.$ext")
                 if (isClear) ImageProcessor.savePng(bmp, tmp) else ImageProcessor.saveJpeg(bmp, tmp, 96)
                 bmp.recycle()
                 PdfEngine.saveToGallery(appContext(), tmp, tmp.name, mime) != null
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
-            toast(if (ok) "Saved HD portrait to Pictures/Dayscanner" else "Could not save portrait")
+            toast(
+                when {
+                    ok && forceTransparentPng -> "Saved backgroundless PNG to Pictures/Dayscanner"
+                    ok -> "Saved HD portrait to Pictures/Dayscanner"
+                    forceTransparentPng -> "Remove background first to save a transparent PNG"
+                    else -> "Could not save portrait"
+                }
+            )
         }
     }
 
