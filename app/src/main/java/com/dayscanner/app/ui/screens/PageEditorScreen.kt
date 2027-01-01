@@ -337,7 +337,7 @@ fun PageEditorScreen(
                                         onDrag = { change, drag ->
                                             if (activeHandle !in 0..7) return@detectDragGestures
                                             change.consume()
-                                            val candidate = corners.map { PointF(it.x, it.y) }
+                                            val candidate = corners.map { PointF(it.x, it.y) }.toMutableList()
                                             if (activeHandle in 0..3) {
                                                 candidate[activeHandle] = PointF(
                                                     ((change.position.x - ox) / dw).coerceIn(0f, 1f),
