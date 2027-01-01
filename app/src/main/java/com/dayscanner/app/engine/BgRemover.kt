@@ -45,7 +45,8 @@ object BgRemover {
         val maskW: Int,
         val maskH: Int,
         val engineName: String = "ORMBG INT8 (1024)",
-        val inferenceMs: Long = 0L
+        val inferenceMs: Long = 0L,
+        val fallbackNote: String? = null
     )
 
     data class CutoutResult(
@@ -120,16 +121,33 @@ object BgRemover {
         val argbSrc = if (source.config == Bitmap.Config.ARGB_8888) source
         else source.copy(Bitmap.Config.ARGB_8888, false)
 
-        val matte: RawAlphaMatte = if (!forceFallback) {
-            val ormbg = getPrimaryEngine()
-            if (ormbg != null) {
-                runCatching { ormbg.predictAlphaMatte(argbSrc) }
-                    .getOrElse { getFallbackEngine().predictAlphaMatte(argbSrc) }
-            } else {
-                getFallbackEngine().predictAlphaMatte(argbSrc)
-            }
+        val ormbg = if (!forceFallback) getPrimaryEngine() else null
+        val prevCrashStage = ormbg?.checkPreviousNativeCrashStage()
+
+        val matte: RawAlphaMatte = if (!forceFallback && ormbg != null && prevCrashStage == null) {
+            runCatching { ormbg.predictAlphaMatte(argbSrc) }
+                .getOrElse { err ->
+                    val fb = getFallbackEngine().predictAlphaMatte(argbSrc)
+                    RawAlphaMatte(
+                        alpha = fb.alpha,
+                        width = fb.width,
+                        height = fb.height,
+                        engineName = fb.engineName,
+                        inferenceMs = fb.inferenceMs,
+                        fallbackNote = "ORMBG err: ${err.javaClass.simpleName}"
+                    )
+                }
         } else {
-            getFallbackEngine().predictAlphaMatte(argbSrc)
+            val fb = getFallbackEngine().predictAlphaMatte(argbSrc)
+            val note = if (prevCrashStage != null) "Safe mode (prev crash @ $prevCrashStage)" else null
+            RawAlphaMatte(
+                alpha = fb.alpha,
+                width = fb.width,
+                height = fb.height,
+                engineName = fb.engineName,
+                inferenceMs = fb.inferenceMs,
+                fallbackNote = note
+            )
         }
 
         val w = argbSrc.width
@@ -332,7 +350,8 @@ object BgRemover {
                 maskW = mw,
                 maskH = mh,
                 engineName = matte.engineName,
-                inferenceMs = matte.inferenceMs
+                inferenceMs = matte.inferenceMs,
+                fallbackNote = matte.fallbackNote
             )
         )
     }

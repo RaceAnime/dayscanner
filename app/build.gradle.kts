@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayscanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6500
-        versionName = "6.5.0"
+        versionCode = 6501
+        versionName = "6.5.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -111,7 +111,8 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-devanagari:16.0.1")
 
     // Offline High-Accuracy Portrait Matting (ORMBG INT8 1024×1024 bundled in assets, Apache-2.0, zero internet)
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
+    // Pinned to 1.20.0 (avoids 1.23.x ARM64 native crash regressions on some Android devices)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     // Offline On-Device Selfie Segmentation (lightweight low-RAM fallback, zero internet)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")

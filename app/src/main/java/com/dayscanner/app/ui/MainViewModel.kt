@@ -1529,8 +1529,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = true, busyMessage = "Running offline ORMBG 1024 cutout (${item.cutoutMode})…") }
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    // Decode FULL native resolution (up to 3200px) — never downscale before mask refinement!
-                    val src = ImageProcessor.decodeSampled(item.originalPath, 3200)
+                    // Decode high-res portrait capped at 2048px (>4× 300 DPI passport print size)
+                    // to keep peak native + JVM RAM safely bounded alongside ORMBG 1024×1024.
+                    val src = ImageProcessor.decodeSampled(item.originalPath, 2048)
                         ?: error("Photo missing")
                     val mode = BgRemover.CutoutMode.fromId(item.cutoutMode)
                     val cutRes = BgRemover.removeBackgroundWithStats(src, mode)
@@ -1544,7 +1545,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             res.onSuccess { (path, st) ->
                 onReady(path)
-                toast("${st.engineName} · ${st.inferenceMs} ms (${st.inputW}×${st.inputH})")
+                val extra = st.fallbackNote?.let { " · $it" } ?: ""
+                toast("${st.engineName} · ${st.inferenceMs} ms (${st.inputW}×${st.inputH})$extra")
             }.onFailure { err ->
                 toast("BG removal failed: ${err.localizedMessage ?: "error"}")
             }

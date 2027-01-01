@@ -19,10 +19,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.FloatBuffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -34,7 +34,8 @@ class RawAlphaMatte(
     val width: Int,
     val height: Int,
     val engineName: String,
-    val inferenceMs: Long
+    val inferenceMs: Long,
+    val fallbackNote: String? = null
 )
 
 /**
@@ -50,12 +51,19 @@ interface BackgroundRemoverEngine {
 
 /**
  * Primary high-accuracy offline matting engine powered by ORMBG INT8 (`ormbg_int8.onnx`,
- * Apache-2.0, 44.32 MB, 1024×1024) running on ONNX Runtime Android.
+ * Apache-2.0, 44.32 MB, 1024×1024) running on ONNX Runtime Android 1.20.0.
  *
- * - 100% offline: loaded strictly from bundled APK assets (`assets/models/ormbg_int8.onnx`).
- * - Lazy-loaded only on first Remove BG invocation; extracted once via atomic rename to app
- *   private storage so ORT maps the file directly without spiking JVM heap.
- * - Multi-threaded CPU / XNNPACK execution with safe fallback and zero background spinning.
+ * Crash-safety hardening:
+ *  - Pure CPU Execution Provider (no XNNPACK on DynamicQuantizeLinear/ConvInteger graphs,
+ *    preventing native SIGSEGV/SIGABRT partitioning crashes on ARM64 Android).
+ *  - BASIC_OPT + SEQUENTIAL + memoryPatternOptimization(false) + setCPUArenaAllocator(false)
+ *    + intraOpNumThreads(2) keeps peak native memory bounded on tablets and mid-range phones.
+ *  - Direct ByteBuffer input avoids 12 MB JVM heap allocation + copy.
+ *  - `sessionMutex` protects both `run()` and `close()` so `onTrimMemory()` can never tear down
+ *    the native session mid-inference.
+ *  - Persistent disk breadcrumb (`filesDir/models/ormbg_state.txt`) synced before every native
+ *    stage so if a device ever suffers a native signal crash, the next launch automatically falls
+ *    back to ML Kit + local CIE-Lab ΔE refinement instead of crash-looping.
  */
 class OrmbgOnnxEngine(
     private val context: Context
@@ -68,6 +76,31 @@ class OrmbgOnnxEngine(
     @Volatile private var ortEnv: OrtEnvironment? = null
     @Volatile private var ortSession: OrtSession? = null
     @Volatile private var inputName: String = "pixel_values"
+
+    private val stateFile: File
+        get() = File(File(context.filesDir, "models").apply { mkdirs() }, STATE_FILE_NAME)
+
+    /** Returns the stage name if a previous run died mid-native call (without finishing), else null. */
+    fun checkPreviousNativeCrashStage(): String? = runCatching {
+        val f = stateFile
+        if (!f.exists()) return null
+        val txt = f.readText().trim()
+        if (txt.startsWith("RUNNING:")) txt.removePrefix("RUNNING:") else null
+    }.getOrNull()
+
+    fun clearCrashMarker() {
+        runCatching { stateFile.writeText("CLEARED") }
+    }
+
+    private fun writeStage(stage: String) {
+        runCatching {
+            FileOutputStream(stateFile, false).use { fos ->
+                fos.write(stage.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+        }
+    }
 
     private fun ensureModelFile(): File {
         val dir = File(context.filesDir, "models").apply { mkdirs() }
@@ -98,131 +131,131 @@ class OrmbgOnnxEngine(
         return target
     }
 
-    private suspend fun getOrCreateSession(): Pair<OrtEnvironment, OrtSession> = sessionMutex.withLock {
-        val existingEnv = ortEnv
-        val existingSession = ortSession
-        if (existingEnv != null && existingSession != null) {
-            return existingEnv to existingSession
-        }
-        withContext(Dispatchers.IO) {
-            val env = existingEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
-            val modelFile = ensureModelFile()
-            val threads = max(2, min(4, Runtime.getRuntime().availableProcessors()))
-
-            val session = createSessionSafely(env, modelFile.absolutePath, threads, useXnnpack = true)
-                ?: createSessionSafely(env, modelFile.absolutePath, threads, useXnnpack = false)
-                ?: error("Could not initialize ORMBG offline session")
-
-            inputName = session.inputNames.firstOrNull() ?: "pixel_values"
-            ortSession = session
-            env to session
-        }
-    }
-
-    private fun createSessionSafely(
-        env: OrtEnvironment,
-        modelPath: String,
-        threads: Int,
-        useXnnpack: Boolean
-    ): OrtSession? = runCatching {
+    private fun createSafeCpuSession(env: OrtEnvironment, modelPath: String): OrtSession {
         OrtSession.SessionOptions().use { opts ->
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            opts.setIntraOpNumThreads(threads)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            opts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            opts.setMemoryPatternOptimization(false)
+            opts.setCPUArenaAllocator(false)
+            opts.setIntraOpNumThreads(2)
             opts.setInterOpNumThreads(1)
             opts.addConfigEntry("session.intra_op.allow_spinning", "0")
             opts.addConfigEntry("session.inter_op.allow_spinning", "0")
-            if (useXnnpack) {
-                runCatching {
-                    opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                }
-            }
-            env.createSession(modelPath, opts)
+            return env.createSession(modelPath, opts)
         }
-    }.getOrNull()
+    }
 
-    override suspend fun predictAlphaMatte(source: Bitmap): RawAlphaMatte = withContext(Dispatchers.Default) {
+    override suspend fun predictAlphaMatte(source: Bitmap): RawAlphaMatte = withContext(Dispatchers.IO) {
         val t0 = SystemClock.elapsedRealtime()
-        val (env, session) = getOrCreateSession()
+        sessionMutex.withLock {
+            writeStage("RUNNING:extract")
+            val modelFile = ensureModelFile()
 
-        // Smooth bilinear resize to 1024×1024 (matches ORMBG preprocessor_config.json exactly)
-        val sz = MODEL_INPUT_SIZE
-        val resized = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
-        Canvas(resized).drawBitmap(
-            source,
-            Rect(0, 0, source.width, source.height),
-            Rect(0, 0, sz, sz),
-            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        )
-
-        val pixels = IntArray(sz * sz)
-        resized.getPixels(pixels, 0, sz, 0, 0, sz, sz)
-        resized.recycle()
-
-        // Pack into NCHW float32 tensor rescaled strictly to [0..1] (no mean/std shift for ORMBG)
-        val planeSize = sz * sz
-        val inputBuffer = FloatBuffer.allocate(3 * planeSize)
-        val inv255 = 1f / 255f
-        for (i in 0 until planeSize) {
-            inputBuffer.put(i, ((pixels[i] shr 16) and 0xFF) * inv255)
-            inputBuffer.put(planeSize + i, ((pixels[i] shr 8) and 0xFF) * inv255)
-            inputBuffer.put(2 * planeSize + i, (pixels[i] and 0xFF) * inv255)
-        }
-        inputBuffer.rewind()
-
-        val shape = longArrayOf(1L, 3L, sz.toLong(), sz.toLong())
-        val rawAlpha = FloatArray(planeSize)
-        var outW = sz
-        var outH = sz
-
-        OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { result ->
-                val outValue = result[0]
-                val outTensor = outValue as OnnxTensor
-                val outShape = outTensor.info.shape
-                if (outShape.size == 4) {
-                    outH = outShape[2].toInt()
-                    outW = outShape[3].toInt()
-                }
-                val outBuf = outTensor.floatBuffer
-                outBuf.rewind()
-                val count = min(rawAlpha.size, outBuf.remaining())
-                for (i in 0 until count) {
-                    val v = outBuf.get(i)
-                    rawAlpha[i] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+            val env = ortEnv ?: run {
+                writeStage("RUNNING:ort_env")
+                OrtEnvironment.getEnvironment().also { ortEnv = it }
+            }
+            val session = ortSession ?: run {
+                writeStage("RUNNING:create_session")
+                createSafeCpuSession(env, modelFile.absolutePath).also {
+                    inputName = it.inputNames.firstOrNull() ?: "pixel_values"
+                    ortSession = it
                 }
             }
-        }
 
-        val elapsed = SystemClock.elapsedRealtime() - t0
-        val finalAlpha = if (outW * outH == rawAlpha.size) rawAlpha else rawAlpha.copyOf(outW * outH)
-        RawAlphaMatte(
-            alpha = finalAlpha,
-            width = outW,
-            height = outH,
-            engineName = engineName,
-            inferenceMs = elapsed
-        )
+            // Smooth bilinear resize to 1024×1024 (matches ORMBG preprocessor_config.json exactly)
+            writeStage("RUNNING:preprocess")
+            val sz = MODEL_INPUT_SIZE
+            val planeSize = sz * sz
+            val resized = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
+            Canvas(resized).drawBitmap(
+                source,
+                Rect(0, 0, source.width, source.height),
+                Rect(0, 0, sz, sz),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            )
+
+            val pixels = IntArray(planeSize)
+            resized.getPixels(pixels, 0, sz, 0, 0, sz, sz)
+            resized.recycle()
+
+            // Direct ByteBuffer in NCHW float32 [0..1] (zero extra JVM heap copy!)
+            val inputBuffer = ByteBuffer.allocateDirect(3 * planeSize * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+            val inv255 = 1f / 255f
+            for (i in 0 until planeSize) {
+                inputBuffer.put(i, ((pixels[i] shr 16) and 0xFF) * inv255)
+                inputBuffer.put(planeSize + i, ((pixels[i] shr 8) and 0xFF) * inv255)
+                inputBuffer.put(2 * planeSize + i, (pixels[i] and 0xFF) * inv255)
+            }
+            inputBuffer.rewind()
+
+            val shape = longArrayOf(1L, 3L, sz.toLong(), sz.toLong())
+            val rawAlpha = FloatArray(planeSize)
+            var outW = sz
+            var outH = sz
+
+            writeStage("RUNNING:ort_run")
+            OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
+                session.run(mapOf(inputName to tensor)).use { result ->
+                    val outTensor = result[0] as? OnnxTensor
+                        ?: error("Unexpected ORMBG output tensor type")
+                    val outShape = outTensor.info.shape
+                    if (outShape.size == 4) {
+                        outH = outShape[2].toInt()
+                        outW = outShape[3].toInt()
+                    }
+                    val outBuf = outTensor.floatBuffer
+                    outBuf.rewind()
+                    val count = min(rawAlpha.size, outBuf.remaining())
+                    for (i in 0 until count) {
+                        val v = outBuf.get(i)
+                        rawAlpha[i] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+                    }
+                }
+            }
+
+            val elapsed = SystemClock.elapsedRealtime() - t0
+            writeStage("OK:${elapsed}ms")
+            val finalAlpha = if (outW * outH == rawAlpha.size) rawAlpha else rawAlpha.copyOf(outW * outH)
+            RawAlphaMatte(
+                alpha = finalAlpha,
+                width = outW,
+                height = outH,
+                engineName = engineName,
+                inferenceMs = elapsed
+            )
+        }
     }
 
     override fun close() {
-        runCatching { ortSession?.close() }
-        ortSession = null
+        // Never close mid-inference! Only release if sessionMutex is uncontended.
+        if (sessionMutex.tryLock()) {
+            try {
+                runCatching { ortSession?.close() }
+                ortSession = null
+            } finally {
+                sessionMutex.unlock()
+            }
+        }
     }
 
     companion object {
         const val MODEL_INPUT_SIZE = 1024
         const val MODEL_FILE_NAME = "ormbg_int8.onnx"
         const val ASSET_MODEL_PATH = "models/$MODEL_FILE_NAME"
+        const val STATE_FILE_NAME = "ormbg_state.txt"
     }
 }
 
 /**
  * Lightweight offline fallback engine using ML Kit Selfie Segmentation.
- * Used only if the primary ORMBG ONNX session fails to initialize on constrained devices.
+ * Used when ORMBG is unavailable or after a native runtime guard trips on a device.
  */
 class MlKitSelfieFallbackEngine : BackgroundRemoverEngine {
 
-    override val engineName: String = "ML Kit Selfie (Fallback)"
+    override val engineName: String = "ML Kit Selfie + Lab"
     override val inputSize: Int = 256
 
     private val segmenter by lazy {
