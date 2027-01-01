@@ -233,13 +233,15 @@ object PdfEngine {
     }
 
     /**
-     * Renders pages of a PDF URI into JPEG files (or preview thumbnails).
+     * Renders ALL pages of a PDF URI lazily one-by-one (no hardcoded page cap!).
+     * Graceful per-page error handling ensures one bad page never aborts the whole book.
      */
     fun renderPdfPages(
         context: Context,
         uri: Uri,
         maxWidth: Int = 1600,
-        maxPages: Int = 40,
+        maxPages: Int = Int.MAX_VALUE,
+        onPageError: ((index: Int, total: Int, error: Throwable) -> Unit)? = null,
         onPage: (index: Int, total: Int, bitmap: Bitmap) -> Unit
     ): Int {
         val temp = File(context.cacheDir, "render_src_${System.currentTimeMillis()}.pdf")
@@ -253,14 +255,21 @@ object PdfEngine {
                     count = renderer.pageCount
                     val limit = min(count, maxPages)
                     for (i in 0 until limit) {
-                        renderer.openPage(i).use { page ->
-                            val scale = maxWidth.toFloat() / page.width.coerceAtLeast(1)
-                            val w = maxWidth
-                            val h = (page.height * scale).toInt().coerceAtLeast(1)
-                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            onPage(i, count, bmp)
+                        var bmp: Bitmap? = null
+                        try {
+                            renderer.openPage(i).use { page ->
+                                val scale = maxWidth.toFloat() / page.width.coerceAtLeast(1)
+                                val w = maxWidth
+                                val h = (page.height * scale).toInt().coerceAtLeast(1)
+                                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                                    it.eraseColor(Color.WHITE)
+                                    page.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                }
+                            }
+                            bmp?.let { onPage(i, count, it) }
+                        } catch (t: Throwable) {
+                            bmp?.recycle()
+                            onPageError?.invoke(i, count, t)
                         }
                     }
                 }

@@ -35,7 +35,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -53,15 +52,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,6 +76,7 @@ import com.dayscanner.app.ui.components.GlassCard
 import com.dayscanner.app.ui.components.GlassChip
 import com.dayscanner.app.ui.components.GlassIconButton
 import com.dayscanner.app.ui.theme.DayColors
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -80,11 +84,38 @@ import kotlin.math.roundToInt
 private enum class EditorTab { FILTERS, CROP, TUNE }
 
 /**
+ * Ensures dragged quad stays strictly convex & non-self-intersecting so perspective warp
+ * never flips inside-out.
+ */
+private fun isValidConvexQuad(pts: List<PointF>): Boolean {
+    if (pts.size != 4) return false
+    var positive = 0
+    var negative = 0
+    for (i in 0..3) {
+        val a = pts[i]
+        val b = pts[(i + 1) % 4]
+        val c = pts[(i + 2) % 4]
+        val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+        if (abs(cross) < 0.004f) return false
+        if (cross > 0f) positive++ else negative++
+    }
+    if (positive != 4 && negative != 4) return false
+    // Minimum area check (at least 4% of image)
+    var area = 0f
+    for (i in 0..3) {
+        val a = pts[i]; val b = pts[(i + 1) % 4]
+        area += (a.x * b.y - b.x * a.y)
+    }
+    return abs(area) * 0.5f >= 0.04f
+}
+
+/**
  * Upgraded Multi-Page Editor with:
- *  - Slide-to-next-page Crop & Edit flow (Prev / Next arrows, swipe in Filters/Tune, "Apply & Next →" in Crop)
+ *  - Drag BOTH 4 corner vertices AND 4 edge midpoint bars (generous hitboxes + magnifier loupe + convex guard!)
+ *  - Slide-to-next-page Crop & Edit flow (Prev / Next arrows, swipe in Filters/Tune, "Apply & Next" in Crop)
  *  - Real automatic offline document corner detection (handles dark desks, gray margins & clean white PDFs)
  *  - Blurry Photo Cleaner / Deblur engine + live Laplacian sharpness indicator
- *  - Rule-of-thirds crop overlay & rotation-aware perspective warping
+ *  - Full-resolution rotation-aware perspective warping
  */
 @Composable
 fun PageEditorScreen(
@@ -155,7 +186,8 @@ fun PageEditorScreen(
     }
 
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var activeCorner by remember { mutableIntStateOf(-1) }
+    // activeHandle: 0..3 = vertex corners (TL,TR,BR,BL), 4..7 = edge midpoints (Top,Right,Bottom,Left)
+    var activeHandle by remember { mutableIntStateOf(-1) }
     var swipeAccum by remember { mutableFloatStateOf(0f) }
 
     val sharpLabel = when {
@@ -172,7 +204,7 @@ fun PageEditorScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp)
+            .padding(horizontal = 14.dp)
     ) {
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -198,16 +230,12 @@ fun PageEditorScreen(
                     else -> "Save"
                 },
                 icon = Icons.Rounded.Check,
-                modifier = Modifier.height(42.dp),
+                modifier = Modifier.height(46.dp),
                 onClick = {
                     if (tab == EditorTab.CROP) {
                         val hasNext = pageIdx < pages.lastIndex
                         onApplyCrop(page.id, corners.toList(), rotation) {
-                            if (hasNext) {
-                                pageIdx++
-                            } else {
-                                tab = EditorTab.FILTERS
-                            }
+                            if (hasNext) pageIdx++ else tab = EditorTab.FILTERS
                         }
                     } else {
                         onSaveEdits(page.id, selectedFilter, rotation, brightness, contrast, sharpness, true)
@@ -218,7 +246,7 @@ fun PageEditorScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Preview canvas (+ interactive 4-corner auto-perspective cropper OR swipe to switch page!)
+        // Preview canvas (+ interactive 4-vertex & 4-edge perspective cropper with loupe!)
         GlassCard(
             shape = RoundedCornerShape(24.dp),
             strong = true,
@@ -256,7 +284,7 @@ fun PageEditorScreen(
                 contentAlignment = Alignment.Center
             ) {
                 if (previewBitmap != null) {
-                    val img = previewBitmap.asImageBitmap()
+                    val img = remember(previewBitmap) { previewBitmap.asImageBitmap() }
                     Image(
                         bitmap = img,
                         contentDescription = "Preview",
@@ -281,26 +309,63 @@ fun PageEditorScreen(
                                     detectDragGestures(
                                         onDragStart = { pos ->
                                             var best = -1
-                                            var bestDist = 130f
+                                            var bestDist = 135f
+                                            // 1. Prefer corners (0..3)
                                             corners.forEachIndexed { idx, pt ->
-                                                val px = ox + pt.x * dw
-                                                val py = oy + pt.y * dh
-                                                val d = hypot(pos.x - px, pos.y - py)
-                                                if (d < bestDist) {
-                                                    bestDist = d
-                                                    best = idx
+                                                val d = hypot(pos.x - (ox + pt.x * dw), pos.y - (oy + pt.y * dh))
+                                                if (d < bestDist) { bestDist = d; best = idx }
+                                            }
+                                            // 2. Also check edge midpoints (4=Top, 5=Right, 6=Bottom, 7=Left)
+                                            if (best == -1) {
+                                                var edgeBestDist = 125f
+                                                for (e in 0..3) {
+                                                    val a = corners[e]
+                                                    val b = corners[(e + 1) % 4]
+                                                    val mx = ox + ((a.x + b.x) * 0.5f) * dw
+                                                    val my = oy + ((a.y + b.y) * 0.5f) * dh
+                                                    val d = hypot(pos.x - mx, pos.y - my)
+                                                    if (d < edgeBestDist) {
+                                                        edgeBestDist = d
+                                                        best = 4 + e
+                                                    }
                                                 }
                                             }
-                                            activeCorner = best
+                                            activeHandle = best
                                         },
-                                        onDragEnd = { activeCorner = -1 },
-                                        onDragCancel = { activeCorner = -1 },
-                                        onDrag = { change, _ ->
-                                            if (activeCorner in 0..3) {
-                                                change.consume()
-                                                val nx = ((change.position.x - ox) / dw).coerceIn(0f, 1f)
-                                                val ny = ((change.position.y - oy) / dh).coerceIn(0f, 1f)
-                                                corners[activeCorner] = PointF(nx, ny)
+                                        onDragEnd = { activeHandle = -1 },
+                                        onDragCancel = { activeHandle = -1 },
+                                        onDrag = { change, drag ->
+                                            if (activeHandle !in 0..7) return@detectDragGestures
+                                            change.consume()
+                                            val candidate = corners.map { PointF(it.x, it.y) }
+                                            if (activeHandle in 0..3) {
+                                                candidate[activeHandle] = PointF(
+                                                    ((change.position.x - ox) / dw).coerceIn(0f, 1f),
+                                                    ((change.position.y - oy) / dh).coerceIn(0f, 1f)
+                                                )
+                                            } else {
+                                                // Edge midpoint drag: shift both adjacent corners smoothly along edge normal
+                                                val edgeIdx = activeHandle - 4
+                                                val iA = edgeIdx
+                                                val iB = (edgeIdx + 1) % 4
+                                                val dxN = drag.x / dw
+                                                val dyN = drag.y / dh
+                                                if (edgeIdx == 0 || edgeIdx == 2) {
+                                                    // Top or Bottom edge → shift Y cleanly
+                                                    val newAy = (candidate[iA].y + dyN).coerceIn(0f, 1f)
+                                                    val newBy = (candidate[iB].y + dyN).coerceIn(0f, 1f)
+                                                    candidate[iA] = PointF(candidate[iA].x, newAy)
+                                                    candidate[iB] = PointF(candidate[iB].x, newBy)
+                                                } else {
+                                                    // Right or Left edge → shift X cleanly
+                                                    val newAx = (candidate[iA].x + dxN).coerceIn(0f, 1f)
+                                                    val newBx = (candidate[iB].x + dxN).coerceIn(0f, 1f)
+                                                    candidate[iA] = PointF(newAx, candidate[iA].y)
+                                                    candidate[iB] = PointF(newBx, candidate[iB].y)
+                                                }
+                                            }
+                                            if (isValidConvexQuad(candidate)) {
+                                                for (i in 0..3) corners[i] = candidate[i]
                                             }
                                         }
                                     )
@@ -314,26 +379,51 @@ fun PageEditorScreen(
                                 lineTo(pts[3].x, pts[3].y)
                                 close()
                             }
-                            drawPath(path, color = Color(0x2200C2D1))
+                            drawPath(path, color = Color(0x1E00C2D1))
 
                             // Rule-of-thirds alignment grid inside crop quad
-                            val gridColor = Color.White.copy(alpha = 0.52f)
+                            val gridColor = Color.White.copy(alpha = 0.50f)
                             for (f in listOf(1f / 3f, 2f / 3f)) {
                                 val topP = Offset(pts[0].x + (pts[1].x - pts[0].x) * f, pts[0].y + (pts[1].y - pts[0].y) * f)
                                 val botP = Offset(pts[3].x + (pts[2].x - pts[3].x) * f, pts[3].y + (pts[2].y - pts[3].y) * f)
-                                drawLine(gridColor, topP, botP, strokeWidth = 2f)
+                                drawLine(gridColor, topP, botP, strokeWidth = 1.8f)
                                 val leftP = Offset(pts[0].x + (pts[3].x - pts[0].x) * f, pts[0].y + (pts[3].y - pts[0].y) * f)
                                 val rightP = Offset(pts[1].x + (pts[2].x - pts[1].x) * f, pts[1].y + (pts[2].y - pts[1].y) * f)
-                                drawLine(gridColor, leftP, rightP, strokeWidth = 2f)
+                                drawLine(gridColor, leftP, rightP, strokeWidth = 1.8f)
                             }
 
                             drawPath(
                                 path,
-                                color = DayColors.CyanBright,
-                                style = Stroke(width = 6f, cap = StrokeCap.Round)
+                                color = if (activeHandle >= 0) Color.White else DayColors.CyanBright,
+                                style = Stroke(width = if (activeHandle >= 0) 6.5f else 5.5f, cap = StrokeCap.Round)
                             )
+
+                            // Draw 4 edge midpoint pill handles (4..7)
+                            for (e in 0..3) {
+                                val a = pts[e]
+                                val b = pts[(e + 1) % 4]
+                                val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f)
+                                val isEdgeActive = activeHandle == (4 + e)
+                                val isHorizontalEdge = e == 0 || e == 2
+                                val pillW = if (isHorizontalEdge) (if (isEdgeActive) 64f else 48f) else (if (isEdgeActive) 22f else 16f)
+                                val pillH = if (isHorizontalEdge) (if (isEdgeActive) 22f else 16f) else (if (isEdgeActive) 64f else 48f)
+                                drawRoundRect(
+                                    color = if (isEdgeActive) Color.White else DayColors.CyanBright,
+                                    topLeft = Offset(mid.x - pillW / 2f, mid.y - pillH / 2f),
+                                    size = Size(pillW, pillH),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(12f, 12f)
+                                )
+                                drawRoundRect(
+                                    color = DayColors.CyanPrimary,
+                                    topLeft = Offset(mid.x - pillW / 2f + 4f, mid.y - pillH / 2f + 4f),
+                                    size = Size(pillW - 8f, pillH - 8f),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(8f, 8f)
+                                )
+                            }
+
+                            // Draw 4 vertex corner handles (0..3)
                             pts.forEachIndexed { i, p ->
-                                val isActive = i == activeCorner
+                                val isActive = i == activeHandle
                                 drawCircle(
                                     color = DayColors.CyanBright.copy(alpha = if (isActive) 0.45f else 0.25f),
                                     radius = if (isActive) 44f else 32f,
@@ -350,6 +440,38 @@ fun PageEditorScreen(
                                     center = p
                                 )
                             }
+
+                            // Subtle magnified loupe while dragging a corner vertex (0..3)
+                            if (activeHandle in 0..3) {
+                                val cNorm = corners[activeHandle]
+                                val handlePos = pts[activeHandle]
+                                val loupeR = 72f
+                                val loupeCenter = Offset(
+                                    x = handlePos.x.coerceIn(loupeR + 12f, size.width - loupeR - 12f),
+                                    y = if (handlePos.y > loupeR * 2.5f) handlePos.y - loupeR * 1.9f else handlePos.y + loupeR * 1.9f
+                                )
+                                val srcCx = (cNorm.x * previewBitmap.width).roundToInt()
+                                val srcCy = (cNorm.y * previewBitmap.height).roundToInt()
+                                val sampleHalf = 70
+                                val loupePath = Path().apply {
+                                    addOval(Rect(loupeCenter.x - loupeR, loupeCenter.y - loupeR, loupeCenter.x + loupeR, loupeCenter.y + loupeR))
+                                }
+                                clipPath(loupePath) {
+                                    drawRect(Color(0xFF0E242C), Offset(loupeCenter.x - loupeR, loupeCenter.y - loupeR), Size(loupeR * 2, loupeR * 2))
+                                    drawImage(
+                                        image = img,
+                                        srcOffset = IntOffset(srcCx - sampleHalf, srcCy - sampleHalf),
+                                        srcSize = IntSize(sampleHalf * 2, sampleHalf * 2),
+                                        dstOffset = IntOffset((loupeCenter.x - loupeR).roundToInt(), (loupeCenter.y - loupeR).roundToInt()),
+                                        dstSize = IntSize((loupeR * 2).roundToInt(), (loupeR * 2).roundToInt())
+                                    )
+                                    // Crisp crosshair inside loupe
+                                    drawLine(DayColors.CyanBright, Offset(loupeCenter.x - 22f, loupeCenter.y), Offset(loupeCenter.x + 22f, loupeCenter.y), strokeWidth = 2.5f)
+                                    drawLine(DayColors.CyanBright, Offset(loupeCenter.x, loupeCenter.y - 22f), Offset(loupeCenter.x, loupeCenter.y + 22f), strokeWidth = 2.5f)
+                                }
+                                drawCircle(Color.White, loupeR, loupeCenter, style = Stroke(width = 5f))
+                                drawCircle(DayColors.CyanPrimary, loupeR + 3f, loupeCenter, style = Stroke(width = 2.5f))
+                            }
                         }
                     }
                 }
@@ -364,17 +486,21 @@ fun PageEditorScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+            ) {
                 GlassChip("Filters", tab == EditorTab.FILTERS, Icons.Rounded.AutoAwesome) { tab = EditorTab.FILTERS }
                 GlassChip("Crop", tab == EditorTab.CROP, Icons.Rounded.Crop) { tab = EditorTab.CROP }
                 GlassChip("Tune", tab == EditorTab.TUNE, Icons.Rounded.Tune) { tab = EditorTab.TUNE }
             }
             if (pages.size > 1) {
+                Spacer(Modifier.width(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     GlassIconButton(
                         Icons.AutoMirrored.Rounded.ArrowBack,
                         "Previous page",
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(40.dp)
                     ) {
                         if (pageIdx > 0) {
                             if (tab != EditorTab.CROP) {
@@ -387,7 +513,7 @@ fun PageEditorScreen(
                     GlassIconButton(
                         Icons.AutoMirrored.Rounded.ArrowForward,
                         "Next page",
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(40.dp)
                     ) {
                         if (pageIdx < pages.lastIndex) {
                             if (tab != EditorTab.CROP) {
@@ -460,7 +586,7 @@ fun PageEditorScreen(
                 EditorTab.CROP -> {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "Corners auto-detected. Drag any handle, tap Apply & Next to slide through pages, or tap Auto Detect.",
+                            "Drag any corner vertex OR edge bar to resize. Tap Apply & Next to slide through pages.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Row(

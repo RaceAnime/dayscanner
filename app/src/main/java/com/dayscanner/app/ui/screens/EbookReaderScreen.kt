@@ -15,6 +15,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -88,8 +90,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.alpha
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -133,7 +141,8 @@ private class ReaderBridge(
     private val onTap: (String) -> Unit,
     private val onProgressUpdate: (Float, Int, Int) -> Unit,
     private val onSelection: (String) -> Unit,
-    private val onAnnotationTap: (String) -> Unit
+    private val onAnnotationTap: (String) -> Unit,
+    private val onLayoutReady: () -> Unit
 ) {
     @JavascriptInterface
     fun onTapZone(zone: String) {
@@ -153,6 +162,11 @@ private class ReaderBridge(
     @JavascriptInterface
     fun onAnnotationClicked(id: String) {
         mainHandler.post { onAnnotationTap(id) }
+    }
+
+    @JavascriptInterface
+    fun onChapterReady() {
+        mainHandler.post { onLayoutReady() }
     }
 }
 
@@ -200,7 +214,12 @@ fun EbookReaderScreen(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastLoadedKey by remember { mutableStateOf("") }
     var pageReady by remember { mutableStateOf(false) }
+    var chapterRevealed by remember { mutableStateOf(false) }
+    var chapterSwitchSeq by remember { mutableIntStateOf(0) }
     var lastSaveMs by remember { mutableStateOf(0L) }
+    val readerScope = rememberCoroutineScope()
+    // Pre-parsed raw chapter HTML cache (keeps prev / current / next chapters ready off-thread!)
+    val rawChapterCache = remember(book.id) { mutableMapOf<Int, String>() }
 
     val latestSettings by rememberUpdatedState(settings)
     val latestBook by rememberUpdatedState(book)
@@ -563,34 +582,112 @@ fun EbookReaderScreen(
                     layoutPages(j !== null ? undefined : window.__dayCurPageIdx);
                     if (j !== null) window.__dayJumpFraction(j);
                     else computeProgress();
-                  }, 120);
-                  // Re-measure once images/fonts settle
-                  setTimeout(function() { layoutPages(); computeProgress(); }, 380);
+                    if (window.DayReader && window.DayReader.onChapterReady) window.DayReader.onChapterReady();
+                  }, 50);
+                  // Re-measure quietly once images/fonts settle (without flashing curtain)
+                  setTimeout(function() { layoutPages(); computeProgress(); }, 320);
                 } else {
                   var j2 = $jumpVal;
-                  if (j2 !== null) setTimeout(function() { window.__dayJumpFraction(j2); }, 90);
-                  else setTimeout(computeProgress, 90);
+                  if (j2 !== null) setTimeout(function() {
+                    window.__dayJumpFraction(j2);
+                    if (window.DayReader && window.DayReader.onChapterReady) window.DayReader.onChapterReady();
+                  }, 45);
+                  else setTimeout(function() {
+                    computeProgress();
+                    if (window.DayReader && window.DayReader.onChapterReady) window.DayReader.onChapterReady();
+                  }, 45);
                 }
-              } catch (err) {}
+              } catch (err) {
+                if (window.DayReader && window.DayReader.onChapterReady) window.DayReader.onChapterReady();
+              }
             })();
         """.trimIndent()
         wv.evaluateJavascript(js, null)
     }
 
-    fun loadChapter(wv: WebView, chIdx: Int, targetFraction: Float) {
-        val ch = book.chapters.getOrNull(chIdx) ?: return
+    fun buildInlineStyleTag(s: ReaderSettings): String {
+        val baseCss = buildString {
+            append("@font-face { font-family: 'OpenDyslexic'; src: url('file:///android_asset/fonts/OpenDyslexic-Regular.otf') format('opentype'); font-weight: normal; font-style: normal; } ")
+            append("html, body { background: ").append(s.theme.bgHex)
+            append(" !important; color: ").append(s.theme.fgHex)
+            append(" !important; font-family: ").append(s.font.cssFamily)
+            append(" !important; font-size: ").append(s.fontSizePx)
+            append("px !important; line-height: ").append(s.lineHeight)
+            append(" !important; margin: 0 !important; padding: 0 !important; -webkit-text-size-adjust: 100%; } ")
+            if (s.pagedMode) {
+                append("html, body { width: 100vw !important; height: 100vh !important; overflow: hidden !important; } ")
+            } else {
+                append("body { box-sizing: border-box !important; overflow-x: hidden !important; overflow-y: auto !important; padding: 20px ").append(s.marginPx).append("px 76px ").append(s.marginPx).append("px !important; } ")
+            }
+            append("a { color: ").append(s.theme.linkHex).append(" !important; } ")
+            append("img, svg, canvas, video { max-width: 100% !important; height: auto !important; } ")
+        }
+        return "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no\">" +
+            "<style id=\"__day_reader_style\">$baseCss</style>"
+    }
+
+    fun readAndPrepareChapter(chIdx: Int, s: ReaderSettings): Pair<String, String>? {
+        val ch = book.chapters.getOrNull(chIdx) ?: return null
         val file = File(book.rootDir, ch.relativePath)
-        if (!file.exists()) return
+        if (!file.exists()) return null
+        val raw = rawChapterCache[chIdx] ?: runCatching { file.readText(Charsets.UTF_8) }.getOrNull()?.also {
+            if (rawChapterCache.size >= 4) {
+                val oldest = rawChapterCache.keys.firstOrNull { kotlin.math.abs(it - chIdx) > 1 }
+                if (oldest != null) rawChapterCache.remove(oldest)
+            }
+            rawChapterCache[chIdx] = it
+        } ?: return null
+        val clean = if (s.enableChapterJs) raw else raw.replace(Regex("(?is)<script[^>]*>.*?</script>"), "")
+        val styleTag = buildInlineStyleTag(s)
+        val styled = when {
+            Regex("(?i)</head>").containsMatchIn(clean) -> clean.replaceFirst(Regex("(?i)</head>"), "$styleTag</head>")
+            Regex("(?i)<body").containsMatchIn(clean) -> clean.replaceFirst(Regex("(?i)<body"), "<head>$styleTag</head><body")
+            else -> "<!DOCTYPE html><html><head>$styleTag</head><body>$clean</body></html>"
+        }
+        return Uri.fromFile(file).toString() to styled
+    }
+
+    fun preloadAdjacentChapters(centerIdx: Int) {
+        readerScope.launch(Dispatchers.IO) {
+            listOf(centerIdx + 1, centerIdx - 1).forEach { adj ->
+                if (adj in book.chapters.indices && !rawChapterCache.containsKey(adj)) {
+                    val ch = book.chapters[adj]
+                    val f = File(book.rootDir, ch.relativePath)
+                    if (f.exists()) {
+                        runCatching { f.readText(Charsets.UTF_8) }.getOrNull()?.let { txt ->
+                            rawChapterCache[adj] = txt
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadChapter(wv: WebView, chIdx: Int, targetFraction: Float) {
         pendingScrollFraction = targetFraction
         pageReady = false
-        val fileUrl = Uri.fromFile(file).toString()
-        lastLoadedKey = "$chIdx:${settings.enableChapterJs}"
-        if (settings.enableChapterJs) {
-            wv.loadUrl(fileUrl)
-        } else {
-            val rawHtml = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
-            val stripped = rawHtml.replace(Regex("(?is)<script[^>]*>.*?</script>"), "")
-            wv.loadDataWithBaseURL(fileUrl, stripped, "text/html", "UTF-8", null)
+        chapterRevealed = false
+        val mySeq = ++chapterSwitchSeq
+        val sSnapshot = latestSettings
+        lastLoadedKey = "$chIdx:${sSnapshot.enableChapterJs}"
+
+        readerScope.launch {
+            val prepared = withContext(Dispatchers.IO) {
+                readAndPrepareChapter(chIdx, sSnapshot)
+            }
+            if (prepared != null && mySeq == chapterSwitchSeq) {
+                val (fileUrl, styledHtml) = prepared
+                wv.setBackgroundColor(android.graphics.Color.parseColor(sSnapshot.theme.bgHex))
+                wv.loadDataWithBaseURL(fileUrl, styledHtml, "text/html", "UTF-8", null)
+                preloadAdjacentChapters(chIdx)
+            } else if (mySeq == chapterSwitchSeq) {
+                chapterRevealed = true
+            }
+            // Safety fallback: never keep the theme curtain closed longer than 550ms
+            delay(550L)
+            if (mySeq == chapterSwitchSeq && !chapterRevealed) {
+                chapterRevealed = true
+            }
         }
     }
 
@@ -656,7 +753,7 @@ fun EbookReaderScreen(
                         @Suppress("DEPRECATION")
                         allowUniversalAccessFromFileURLs = false
                         blockNetworkLoads = true
-                        blockNetworkImage = false
+                        blockNetworkImage = true
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         loadWithOverviewMode = true
                         useWideViewPort = true
@@ -698,6 +795,9 @@ fun EbookReaderScreen(
                             onSelection = { txt -> selectedText = txt },
                             onAnnotationTap = { id ->
                                 inspectedAnn = latestBook.annotations.firstOrNull { it.id == id }
+                            },
+                            onLayoutReady = {
+                                chapterRevealed = true
                             }
                         ),
                         "DayReader"
@@ -774,6 +874,21 @@ fun EbookReaderScreen(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Opaque theme-matched crossfade curtain (eliminates white/unstyled flash on chapter switches!)
+        val curtainAlpha by animateFloatAsState(
+            targetValue = if (chapterRevealed) 0f else 1f,
+            animationSpec = tween(durationMillis = if (chapterRevealed) 160 else 60),
+            label = "chapterCurtain"
+        )
+        if (curtainAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(curtainAlpha)
+                    .background(themeBg)
+            )
+        }
 
         // Subtle software brightness dimmer overlay (non-touch-intercepting)
         val dimAlpha = (1f - settings.brightness).coerceIn(0f, 0.65f)

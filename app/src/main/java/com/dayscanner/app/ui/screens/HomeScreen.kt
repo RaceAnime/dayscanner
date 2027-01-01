@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Portrait
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
@@ -120,7 +121,8 @@ fun HomeScreen(
     onQuickMoveIdFolder: (ScanDocument) -> Unit = {},
     onMergeDocs: (List<String>, String, Boolean) -> Unit = { _, _, _ -> },
     onDeleteDocs: (Set<String>) -> Unit = {},
-    onMoveDocsFolder: (Set<String>, String) -> Unit = { _, _ -> }
+    onMoveDocsFolder: (Set<String>, String) -> Unit = { _, _ -> },
+    onShareDocs: (List<String>, Boolean) -> Unit = { _, _ -> }
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showNewFolder by remember { mutableStateOf(false) }
@@ -135,6 +137,7 @@ fun HomeScreen(
     var mergeTitle by remember { mutableStateOf("") }
     var mergeDeleteOriginals by remember { mutableStateOf(false) }
     var showBulkMoveDialog by remember { mutableStateOf(false) }
+    var showBulkShareDialog by remember { mutableStateOf(false) }
     var confirmBulkDelete by remember { mutableStateOf(false) }
 
     fun toggleDocSelect(docId: String) {
@@ -193,10 +196,18 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     QuickActionOrb(
+                        icon = Icons.Rounded.Share,
+                        label = "Share (${selectedDocIds.size})",
+                        accent = DayColors.CyanPrimary,
+                        containerColor = DayColors.CyanContainer,
+                        modifier = Modifier.weight(1f),
+                        onClick = { showBulkShareDialog = true }
+                    )
+                    QuickActionOrb(
                         icon = Icons.Rounded.MergeType,
-                        label = "Merge (${selectedDocIds.size})",
-                        accent = if (selectedDocIds.size >= 2) DayColors.CyanPrimary else DayColors.InkMuted,
-                        containerColor = if (selectedDocIds.size >= 2) DayColors.CyanContainer else Color(0xFFE5EEF0),
+                        label = "Merge",
+                        accent = if (selectedDocIds.size >= 2) Color(0xFF0D9488) else DayColors.InkMuted,
+                        containerColor = if (selectedDocIds.size >= 2) Color(0xFFCCFBF1) else Color(0xFFE5EEF0),
                         modifier = Modifier.weight(1f),
                         onClick = {
                             if (selectedDocIds.size >= 2) {
@@ -793,6 +804,39 @@ fun HomeScreen(
                 }
             },
             confirmButton = { TextButton(onClick = { showBulkMoveDialog = false }) { Text("Close") } }
+        )
+    }
+
+    if (showBulkShareDialog) {
+        AlertDialog(
+            onDismissRequest = { showBulkShareDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Share ${selectedDocIds.size} Document(s)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Choose how to export and share locally via the system share sheet:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    GlassChip("Share Separate PDFs (${selectedDocIds.size})", true, Icons.Rounded.Share) {
+                        val ids = selectedDocIds
+                        showBulkShareDialog = false
+                        selectMode = false
+                        selectedDocIds = emptyList()
+                        onShareDocs(ids, false)
+                    }
+                    if (selectedDocIds.size >= 2) {
+                        GlassChip("Merge into 1 PDF & Share", false, Icons.Rounded.MergeType) {
+                            val ids = selectedDocIds
+                            showBulkShareDialog = false
+                            selectMode = false
+                            selectedDocIds = emptyList()
+                            onShareDocs(ids, true)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBulkShareDialog = false }) { Text("Cancel") } }
         )
     }
 

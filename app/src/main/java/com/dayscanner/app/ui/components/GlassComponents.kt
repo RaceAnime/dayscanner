@@ -320,7 +320,7 @@ fun GlassChip(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
         ) {
             if (icon != null) {
                 Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(15.dp))
@@ -397,7 +397,7 @@ fun GlassIconButton(
     Box(
         modifier = modifier
             .bouncyClickable(pressedScale = 0.90f, onClick = onClick)
-            .size(42.dp)
+            .size(46.dp)
             .shadow(5.dp, CircleShape, ambientColor = Color(0x1C007E8F), spotColor = Color(0x1E007E8F))
             .clip(CircleShape)
             .background(

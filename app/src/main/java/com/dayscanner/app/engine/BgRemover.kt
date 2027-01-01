@@ -71,14 +71,17 @@ object BgRemover {
             rawConf[i] = buf.float
         }
 
-        // 1. Light 3x3 erosion on non-core pixels kills thin smoky borders & stray hair haze
+        // 1. Light morphological opening/smoothing on non-core pixels kills thin smoky borders & stray haze
+        //    while keeping fine soft hair wisps intact
         val eroded = FloatArray(mw * mh)
         for (y in 0 until mh) {
             val rowOff = y * mw
             for (x in 0 until mw) {
                 val c = rawConf[rowOff + x]
-                if (c < 0.88f) {
+                if (c < 0.90f) {
                     var minV = c
+                    var sumV = 0f
+                    var cnt = 0
                     for (dy in -1..1) {
                         val ny = (y + dy).coerceIn(0, mh - 1)
                         val nRow = ny * mw
@@ -86,18 +89,26 @@ object BgRemover {
                             val nx = (x + dx).coerceIn(0, mw - 1)
                             val v = rawConf[nRow + nx]
                             if (v < minV) minV = v
+                            sumV += v
+                            cnt++
                         }
                     }
-                    eroded[rowOff + x] = minV * 0.65f + c * 0.35f
+                    val avgV = sumV / cnt
+                    // Blend smooth average with mild erosion for silky organic edges
+                    eroded[rowOff + x] = minV * 0.42f + avgV * 0.36f + c * 0.22f
                 } else {
                     eroded[rowOff + x] = c
                 }
             }
         }
 
+        // 1b. Separable Gaussian blur pass on the mask (radius 2 for Soft, 1 for Auto/Tight)
+        //     eliminates jagged/pixelated stair-stepping around hair, ears, and shoulders!
+        val maskPass = smoothMaskGaussian(eroded, mw, mh, radius = if (mode == CutoutMode.SOFT) 2 else 1)
+
         // 2. Keep ONLY the largest connected foreground component (on a fast <=220px mask grid)
         //    to eliminate dark screenshot frames & disconnected wall blobs!
-        val keepMask = largestComponentKeepMask(eroded, mw, mh, threshold = (mode.low - 0.08f).coerceAtLeast(0.22f))
+        val keepMask = largestComponentKeepMask(maskPass, mw, mh, threshold = (mode.low - 0.08f).coerceAtLeast(0.22f))
 
         // 3. Extract source pixels & sample median background color from confident background pixels
         val outPixels = IntArray(w * h)
@@ -114,7 +125,7 @@ object BgRemover {
             var sx = 0
             while (sx < w) {
                 val mx = ((sx.toFloat() / w) * (mw - 1)).toInt().coerceIn(0, mw - 1)
-                if (eroded[my * mw + mx] < 0.14f) {
+                if (maskPass[my * mw + mx] < 0.14f) {
                     val px = outPixels[sy * w + sx]
                     bgRs.add((px shr 16) and 0xFF)
                     bgGs.add((px shr 8) and 0xFF)
@@ -129,8 +140,9 @@ object BgRemover {
         val bgG = if (hasBgModel) { bgGs.sort(); bgGs[bgGs.size / 2] } else 255
         val bgB = if (hasBgModel) { bgBs.sort(); bgBs[bgBs.size / 2] } else 255
 
-        // Also sample near-edge background color specifically from transition pixels (handles wall/screenshot tint)
-        val rampSpan = (mode.high - mode.low).coerceAtLeast(0.12f)
+        // Build full-resolution soft alpha buffer first so we can anti-alias the final edge band!
+        val alphaBuf = FloatArray(w * h)
+        val rampSpan = (mode.high - mode.low).coerceAtLeast(0.14f)
         for (y in 0 until h) {
             val fy = (y.toFloat() / h) * (mh - 1)
             val y0 = fy.toInt().coerceIn(0, mh - 1)
@@ -143,10 +155,10 @@ object BgRemover {
                 val x1 = (x0 + 1).coerceIn(0, mw - 1)
                 val wx = fx - x0
 
-                val c00 = eroded[y0 * mw + x0]
-                val c10 = eroded[y0 * mw + x1]
-                val c01 = eroded[y1 * mw + x0]
-                val c11 = eroded[y1 * mw + x1]
+                val c00 = maskPass[y0 * mw + x0]
+                val c10 = maskPass[y0 * mw + x1]
+                val c01 = maskPass[y1 * mw + x0]
+                val c11 = maskPass[y1 * mw + x1]
                 val top = c00 + (c10 - c00) * wx
                 val bot = c01 + (c11 - c01) * wx
                 var prob = top + (bot - top) * wy
@@ -158,10 +170,9 @@ object BgRemover {
 
                 val idx = rowOff + x
                 val px = outPixels[idx]
-                val origA = (px ushr 24) and 0xFF
-                var r = (px shr 16) and 0xFF
-                var g = (px shr 8) and 0xFF
-                var b = px and 0xFF
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
 
                 // 4. Color-distance edge matting in the uncertain transition band
                 if (hasBgModel && prob in (mode.low - 0.08f)..0.88f) {
@@ -169,7 +180,6 @@ object BgRemover {
                     val dg = (g - bgG).toFloat()
                     val db = (b - bgB).toFloat()
                     val dist = sqrt(dr * dr + dg * dg + db * db) // 0..441
-                    // Closely matching the background color inside edge halo? Fade it out!
                     val simCut = 42f + mode.colorClean * 38f
                     if (dist < simCut && prob < 0.80f) {
                         val suppress = (1f - dist / simCut) * mode.colorClean * (1f - ((prob - 0.4f) / 0.45f).coerceIn(0f, 1f))
@@ -177,28 +187,91 @@ object BgRemover {
                     }
                 }
 
-                // Smoothstep ramp for silky anti-aliased edge
+                // Smoothstep ramp preserves full continuous soft alpha (never hard 0/255!)
                 val t = ((prob - mode.low) / rampSpan).coerceIn(0f, 1f)
-                val alphaF = t * t * (3f - 2f * t)
-                val a = (origA * alphaF).toInt().coerceIn(0, 255)
+                alphaBuf[idx] = t * t * (3f - 2f * t)
+            }
+        }
 
-                if (a < 10) {
-                    outPixels[idx] = 0
-                } else {
-                    // 5. Edge color decontamination (de-fringe semi-transparent boundary pixels!)
-                    if (hasBgModel && alphaF in 0.10f..0.82f) {
-                        val inv = (1f - alphaF).coerceAtMost(0.65f)
-                        r = ((r - bgR * inv) / (1f - inv)).toInt().coerceIn(0, 255)
-                        g = ((g - bgG * inv) / (1f - inv)).toInt().coerceIn(0, 255)
-                        b = ((b - bgB * inv) / (1f - inv)).toInt().coerceIn(0, 255)
-                    }
-                    outPixels[idx] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        // 5. Final subtle edge-band anti-aliasing feathering at full output resolution
+        val featheredAlpha = featherAlphaEdgeBand(alphaBuf, w, h)
+
+        for (i in outPixels.indices) {
+            val px = outPixels[i]
+            val origA = (px ushr 24) and 0xFF
+            val alphaF = featheredAlpha[i]
+            val a = (origA * alphaF).toInt().coerceIn(0, 255)
+            if (a < 4) {
+                outPixels[i] = 0
+            } else {
+                var r = (px shr 16) and 0xFF
+                var g = (px shr 8) and 0xFF
+                var b = px and 0xFF
+                // 6. Edge color decontamination (de-fringe semi-transparent boundary pixels!)
+                if (hasBgModel && alphaF in 0.08f..0.85f) {
+                    val inv = (1f - alphaF).coerceAtMost(0.65f)
+                    r = ((r - bgR * inv) / (1f - inv)).toInt().coerceIn(0, 255)
+                    g = ((g - bgG * inv) / (1f - inv)).toInt().coerceIn(0, 255)
+                    b = ((b - bgB * inv) / (1f - inv)).toInt().coerceIn(0, 255)
                 }
+                outPixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(outPixels, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    /** Fast separable Gaussian blur on a float probability mask (eliminates stair-stepped mask edges). */
+    private fun smoothMaskGaussian(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
+        val kernel = if (radius >= 2) floatArrayOf(0.06f, 0.24f, 0.40f, 0.24f, 0.06f)
+        else floatArrayOf(0.25f, 0.50f, 0.25f)
+        val r = kernel.size / 2
+        val tmp = FloatArray(w * h)
+        val dst = FloatArray(w * h)
+        // Horizontal pass
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var acc = 0f
+                for (k in -r..r) {
+                    val nx = (x + k).coerceIn(0, w - 1)
+                    acc += src[row + nx] * kernel[k + r]
+                }
+                tmp[row + x] = acc
+            }
+        }
+        // Vertical pass
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var acc = 0f
+                for (k in -r..r) {
+                    val ny = (y + k).coerceIn(0, h - 1)
+                    acc += tmp[ny * w + x] * kernel[k + r]
+                }
+                dst[y * w + x] = acc
+            }
+        }
+        return dst
+    }
+
+    /** Subtle 3x3 Gaussian anti-aliasing strictly on the soft alpha transition band (0.01..0.99). */
+    private fun featherAlphaEdgeBand(alpha: FloatArray, w: Int, h: Int): FloatArray {
+        val out = alpha.copyOf()
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val c = alpha[row + x]
+                if (c <= 0.005f || c >= 0.995f) continue
+                val smoothed = (
+                    alpha[row - w + x - 1] + 2f * alpha[row - w + x] + alpha[row - w + x + 1] +
+                        2f * alpha[row + x - 1] + 4f * c + 2f * alpha[row + x + 1] +
+                        alpha[row + w + x - 1] + 2f * alpha[row + w + x] + alpha[row + w + x + 1]
+                    ) / 16f
+                out[row + x] = smoothed
+            }
+        }
         return out
     }
 

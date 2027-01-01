@@ -314,7 +314,7 @@ fun IdCardCollageScreen(
     }
 
     val pickImages = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(30)
+        ActivityResultContracts.PickMultipleVisualMedia(100)
     ) { uris ->
         if (uris.isNotEmpty()) {
             onImportUris(uris) { savedPaths ->

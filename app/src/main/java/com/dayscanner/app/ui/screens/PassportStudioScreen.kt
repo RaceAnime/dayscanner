@@ -149,7 +149,7 @@ fun PassportStudioScreen(
     var previewPageIdx by remember { mutableIntStateOf(0) }
 
     val pickPhotos = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(10)
+        ActivityResultContracts.PickMultipleVisualMedia(50)
     ) { uris ->
         if (uris.isNotEmpty()) {
             onImportPhotos(uris) { paths ->

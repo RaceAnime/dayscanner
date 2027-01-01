@@ -284,14 +284,55 @@ fun PdfToolsScreen(
                         GlassChip("Clear", false) { splitSelected.clear() }
                     }
                     Spacer(Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        for (i in 0 until splitPageCount.coerceAtMost(60)) {
-                            val sel = splitSelected.contains(i)
-                            GlassChip("P${i + 1}", selected = sel) {
-                                if (sel) splitSelected.remove(i) else splitSelected.add(i)
+                    if (splitPageCount <= 60) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            for (i in 0 until splitPageCount) {
+                                val sel = splitSelected.contains(i)
+                                GlassChip("P${i + 1}", selected = sel) {
+                                    if (sel) splitSelected.remove(i) else splitSelected.add(i)
+                                }
+                            }
+                        }
+                    } else {
+                        var rangeInput by remember(splitPageCount) { mutableStateOf("") }
+                        Text(
+                            "Large PDF ($splitPageCount pages) — enter ranges like 1-25, 40, 61-$splitPageCount:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = DayColors.CyanPrimary
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = rangeInput,
+                                onValueChange = { rangeInput = it },
+                                label = { Text("Pages / ranges") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            GlassChip("Apply", true) {
+                                splitSelected.clear()
+                                rangeInput.split(',', ';', ' ').forEach { tok ->
+                                    val t = tok.trim()
+                                    if (t.contains('-')) {
+                                        val parts = t.split('-')
+                                        val a = parts.getOrNull(0)?.toIntOrNull() ?: return@forEach
+                                        val b = parts.getOrNull(1)?.toIntOrNull() ?: return@forEach
+                                        for (p in minOf(a, b)..maxOf(a, b)) {
+                                            if (p in 1..splitPageCount) splitSelected.add(p - 1)
+                                        }
+                                    } else {
+                                        t.toIntOrNull()?.let { p ->
+                                            if (p in 1..splitPageCount) splitSelected.add(p - 1)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -180,7 +180,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
-                if (!uris.isNullOrEmpty()) vm.importImageUris(uris)
+                if (!uris.isNullOrEmpty()) vm.openMultipleUniversalFiles(uris)
             }
         }
     }
@@ -222,20 +222,20 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
     }
 
     val importImagesLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(30)
+        ActivityResultContracts.PickMultipleVisualMedia(100)
     ) { uris ->
         if (uris.isNotEmpty()) vm.importImageUris(uris, targetDocId = null)
     }
 
     val importPdfLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { vm.importPdfAsDocument(it) } }
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) vm.importMultiplePdfs(uris) }
 
     fun launchScanner(targetDocId: String? = null) {
         scanTargetDocId = targetDocId
         val options = GmsDocumentScannerOptions.Builder()
             .setGalleryImportAllowed(true)
-            .setPageLimit(30)
+            .setPageLimit(100)
             .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
             .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
             .build()
@@ -352,7 +352,8 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         },
                         onMergeDocs = vm::mergeDocuments,
                         onDeleteDocs = vm::deleteDocuments,
-                        onMoveDocsFolder = vm::moveDocumentsToFolder
+                        onMoveDocsFolder = vm::moveDocumentsToFolder,
+                        onShareDocs = vm::shareMultipleDocuments
                     )
                 }
                 is AppRoute.DocDetail -> {
@@ -515,7 +516,9 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         errorMessage = state.fileError,
                         onBack = { vm.navigate(AppRoute.Home) },
                         onOpenUri = vm::openUniversalFile,
+                        onOpenUris = vm::openMultipleUniversalFiles,
                         onImportPdf = vm::importPdfAsDocument,
+                        onImportPdfs = vm::importMultiplePdfs,
                         onClearPreview = vm::clearFilePreview,
                         onConvertToDoc = vm::convertPreviewToDocument,
                         onExportPdf = vm::exportPreviewAsPdf,
@@ -533,6 +536,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         errorMessage = state.ebookError,
                         onBack = { vm.navigate(AppRoute.Home) },
                         onImportBook = vm::importEbook,
+                        onImportBooks = vm::importMultipleEbooks,
                         onOpenBook = vm::openEbook,
                         onExportNotes = vm::exportBookNotes,
                         onDeleteBook = vm::deleteEbook

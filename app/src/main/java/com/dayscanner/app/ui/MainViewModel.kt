@@ -307,47 +307,228 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Imports an existing PDF into an editable multi-page Dayscanner document.
+     * Imports an existing PDF (unlimited pages — full books supported!) into an editable
+     * multi-page Dayscanner document with live page-by-page progress and per-page error resilience.
      */
     fun importPdfAsDocument(uri: Uri) {
+        importMultiplePdfs(listOf(uri))
+    }
+
+    /**
+     * Imports one or multiple PDFs sequentially (unlimited pages per book) completely offline.
+     */
+    fun importMultiplePdfs(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Importing PDF pages…") }
-            val newDocId = withContext(Dispatchers.IO) {
-                runCatching {
-                    val docId = UUID.randomUUID().toString()
-                    val pages = mutableListOf<ScanPage>()
-                    PdfEngine.renderPdfPages(appContext(), uri, maxWidth = 1700, maxPages = 50) { _, _, bmp ->
-                        val pageId = UUID.randomUUID().toString()
-                        val orig = repo.newPageFile(docId, pageId, "orig")
-                        val proc = repo.newPageFile(docId, pageId, "proc")
-                        ImageProcessor.saveJpeg(bmp, orig, 90)
-                        orig.copyTo(proc, overwrite = true)
-                        bmp.recycle()
-                        pages += ScanPage(
-                            id = pageId,
-                            originalPath = orig.absolutePath,
-                            processedPath = proc.absolutePath,
-                            filter = DocFilter.ORIGINAL
+            var lastDocId: String? = null
+            var importedDocs = 0
+            var totalImportedPages = 0
+            var skippedPages = 0
+
+            uris.forEachIndexed { fileIdx, uri ->
+                val displayName = UniversalFileEngine.queryDisplayName(appContext(), uri)
+                    .substringBeforeLast('.')
+                    .ifBlank { repo.defaultTitle("PDF") }
+                val filePrefix = if (uris.size > 1) "File ${fileIdx + 1}/${uris.size} · " else ""
+                _state.update { it.copy(isBusy = true, busyMessage = "${filePrefix}Opening $displayName…") }
+
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val docId = UUID.randomUUID().toString()
+                        val pages = mutableListOf<ScanPage>()
+                        var badCount = 0
+                        PdfEngine.renderPdfPages(
+                            context = appContext(),
+                            uri = uri,
+                            maxWidth = 1700,
+                            maxPages = Int.MAX_VALUE,
+                            onPageError = { _, _, _ -> badCount++ }
+                        ) { index, total, bmp ->
+                            val pageId = UUID.randomUUID().toString()
+                            val orig = repo.newPageFile(docId, pageId, "orig")
+                            val proc = repo.newPageFile(docId, pageId, "proc")
+                            ImageProcessor.saveJpeg(bmp, orig, 90)
+                            orig.copyTo(proc, overwrite = true)
+                            bmp.recycle()
+                            pages += ScanPage(
+                                id = pageId,
+                                originalPath = orig.absolutePath,
+                                processedPath = proc.absolutePath,
+                                filter = DocFilter.ORIGINAL
+                            )
+                            _state.update {
+                                it.copy(busyMessage = "${filePrefix}Importing page ${index + 1} of $total…")
+                            }
+                        }
+                        if (pages.isEmpty()) return@runCatching Triple(null as String?, 0, badCount)
+                        val doc = ScanDocument(
+                            id = docId,
+                            title = displayName,
+                            folder = "General",
+                            pages = pages
                         )
+                        persistDocs(listOf(doc) + _state.value.documents)
+                        Triple(docId, pages.size, badCount)
+                    }.getOrDefault(Triple(null, 0, 0))
+                }
+                val (docId, pageCnt, badCnt) = res
+                if (docId != null) {
+                    lastDocId = docId
+                    importedDocs++
+                    totalImportedPages += pageCnt
+                    skippedPages += badCnt
+                }
+            }
+
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (importedDocs > 0) {
+                if (uris.size == 1 && lastDocId != null) {
+                    navigate(AppRoute.DocDetail(lastDocId!!))
+                }
+                val skipNote = if (skippedPages > 0) " ($skippedPages bad page(s) skipped)" else ""
+                toast("Imported $importedDocs PDF(s) · $totalImportedPages page(s)$skipNote")
+            } else {
+                toast("Failed to import selected PDF(s)")
+            }
+        }
+    }
+
+    /**
+     * Shares multiple selected documents locally via OS share sheet:
+     *  - mergeIntoSinglePdf = false → exports each doc as PDF & shares via ACTION_SEND_MULTIPLE
+     *  - mergeIntoSinglePdf = true  → combines all selected docs into 1 PDF & shares via ACTION_SEND
+     */
+    fun shareMultipleDocuments(docIds: List<String>, mergeIntoSinglePdf: Boolean) {
+        val docs = docIds.mapNotNull { id -> getDocument(id) }.filter { it.pages.isNotEmpty() }
+        if (docs.isEmpty()) {
+            toast("Select at least 1 document with pages")
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    busyMessage = if (mergeIntoSinglePdf) "Merging ${docs.size} doc(s) into 1 PDF…" else "Preparing ${docs.size} PDF(s) to share…"
+                )
+            }
+            val opts = ExportOptions(
+                pageSize = _state.value.settings.defaultPageSize,
+                quality = _state.value.settings.defaultQuality,
+                addPageNumbers = _state.value.settings.includePageNumbers
+            )
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val pkg = appContext().packageName
+                    if (mergeIntoSinglePdf) {
+                        val allPages = docs.flatMap { it.pages }
+                        val combined = ScanDocument(
+                            id = UUID.randomUUID().toString(),
+                            title = if (docs.size == 1) docs.first().title else "Combined_${docs.size}_Docs",
+                            folder = "General",
+                            pages = allPages
+                        )
+                        val out = File(repo.shareCacheDir, safeFileName(combined.title, "pdf"))
+                        PdfEngine.exportDocumentToPdf(combined, opts, out)
+                        listOf(FileProvider.getUriForFile(appContext(), "$pkg.fileprovider", out) to out.name)
+                    } else {
+                        docs.mapIndexed { idx, d ->
+                            _state.update { it.copy(busyMessage = "Preparing PDF ${idx + 1} of ${docs.size}…") }
+                            val out = File(repo.shareCacheDir, safeFileName("${idx + 1}_${d.title}", "pdf"))
+                            PdfEngine.exportDocumentToPdf(d, opts, out)
+                            FileProvider.getUriForFile(appContext(), "$pkg.fileprovider", out) to out.name
+                        }
                     }
-                    if (pages.isEmpty()) return@runCatching null
-                    val doc = ScanDocument(
-                        id = docId,
-                        title = repo.defaultTitle("PDF"),
-                        folder = "General",
-                        pages = pages
-                    )
-                    persistDocs(listOf(doc) + _state.value.documents)
-                    docId
-                }.getOrNull()
+                }
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
-            if (newDocId != null) {
-                navigate(AppRoute.DocDetail(newDocId))
-                toast("PDF imported for editing")
-            } else {
-                toast("Failed to import PDF")
+            result.onSuccess { uriPairs ->
+                if (uriPairs.isEmpty()) return@onSuccess
+                val uris = ArrayList(uriPairs.map { it.first })
+                val intent = if (uris.size == 1) {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "application/pdf"
+                        putExtra(Intent.EXTRA_STREAM, uris.first())
+                        clipData = ClipData.newUri(appContext().contentResolver, uriPairs.first().second, uris.first())
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    val clip = ClipData.newUri(appContext().contentResolver, uriPairs.first().second, uris.first())
+                    for (i in 1 until uris.size) {
+                        clip.addItem(ClipData.Item(uris[i]))
+                    }
+                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                        type = "application/pdf"
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                        clipData = clip
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                appContext().startActivity(
+                    Intent.createChooser(intent, "Share ${uris.size} PDF(s)").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            }.onFailure { err ->
+                toast("Share failed: ${err.localizedMessage ?: "error"}")
             }
+        }
+    }
+
+    /** Multi-file wrapper for Universal File Hub (opens single preview, or batch-imports multiple files!). */
+    fun openMultipleUniversalFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            openUniversalFile(uris.first())
+            return
+        }
+        val ctx = appContext()
+        val pdfUris = mutableListOf<Uri>()
+        val imgUris = mutableListOf<Uri>()
+        val ebookUris = mutableListOf<Uri>()
+        var otherFirst: Uri? = null
+        uris.forEach { u ->
+            val name = UniversalFileEngine.queryDisplayName(ctx, u)
+            val mime = runCatching { ctx.contentResolver.getType(u) }.getOrNull().orEmpty().lowercase()
+            val kind = UniversalFileEngine.detectFormat(name, mime)
+            when {
+                kind == FileFormatKind.PDF -> pdfUris += u
+                mime.startsWith("image/") && !mime.contains("svg") -> imgUris += u
+                mime.contains("epub") || mime.contains("mobi") || name.endsWith(".epub", true) || name.endsWith(".mobi", true) -> ebookUris += u
+                otherFirst == null -> otherFirst = u
+            }
+        }
+        if (pdfUris.isNotEmpty()) importMultiplePdfs(pdfUris)
+        if (imgUris.isNotEmpty()) importImageUris(imgUris)
+        if (ebookUris.isNotEmpty()) importMultipleEbooks(ebookUris)
+        if (otherFirst != null && pdfUris.isEmpty() && imgUris.isEmpty() && ebookUris.isEmpty()) {
+            openUniversalFile(otherFirst!!)
+        }
+    }
+
+    /** Imports multiple EPUB / MOBI ebooks sequentially completely offline. */
+    fun importMultipleEbooks(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importEbook(uris.first())
+            return
+        }
+        viewModelScope.launch {
+            var added = 0
+            uris.forEachIndexed { idx, uri ->
+                val name = UniversalFileEngine.queryDisplayName(appContext(), uri)
+                _state.update { it.copy(isBusy = true, busyMessage = "Adding ebook ${idx + 1} of ${uris.size}: $name…") }
+                val res = withContext(Dispatchers.IO) {
+                    runCatching { ebookRepo.importFromUri(appContext(), uri, name) }
+                }
+                res.onSuccess { book ->
+                    val updated = listOf(book) + _state.value.ebooks.filterNot { it.id == book.id }
+                    withContext(Dispatchers.IO) { ebookRepo.saveLibrary(updated) }
+                    _state.update { it.copy(ebooks = updated, ebookError = null) }
+                    added++
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            toast("Added $added of ${uris.size} ebook(s)")
         }
     }
 

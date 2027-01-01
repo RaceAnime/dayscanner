@@ -292,7 +292,8 @@ object PassportSheetRenderer {
             val rawW = (it.widthMm * pxPerMm).roundToInt().coerceAtLeast(1)
             val rawH = (it.heightMm * pxPerMm).roundToInt().coerceAtLeast(1)
             val minSide = min(rawW, rawH)
-            val mult = if (minSide < 180) 180f / minSide else 1f
+            val targetMin = if (dpiScale >= 0.9f) 360f else 180f
+            val mult = if (minSide < targetMin) targetMin / minSide else 1f
             val tw = (rawW * mult).roundToInt().coerceAtLeast(40)
             val th = (rawH * mult).roundToInt().coerceAtLeast(40)
             renderCroppedPortrait(it, tw, th)?.let { bmp -> portraitCache[it.id] = bmp }

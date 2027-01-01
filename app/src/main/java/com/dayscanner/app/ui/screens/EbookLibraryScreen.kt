@@ -84,6 +84,7 @@ fun EbookLibraryScreen(
     errorMessage: String? = null,
     onBack: () -> Unit,
     onImportBook: (Uri) -> Unit,
+    onImportBooks: (List<Uri>) -> Unit = { uris -> uris.firstOrNull()?.let(onImportBook) },
     onOpenBook: (String) -> Unit,
     onExportNotes: (String) -> Unit,
     onDeleteBook: (String) -> Unit
@@ -92,8 +93,8 @@ fun EbookLibraryScreen(
     var deleteCandidate by remember { mutableStateOf<EbookMeta?>(null) }
 
     val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { onImportBook(it) } }
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) onImportBooks(uris) }
 
     val filtered = remember(books, searchQuery) {
         val sorted = books.sortedByDescending { it.lastOpenedAt }

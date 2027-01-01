@@ -110,7 +110,9 @@ fun UniversalFilesScreen(
     errorMessage: String? = null,
     onBack: () -> Unit,
     onOpenUri: (Uri) -> Unit,
+    onOpenUris: (List<Uri>) -> Unit = { uris -> uris.firstOrNull()?.let(onOpenUri) },
     onImportPdf: (Uri) -> Unit,
+    onImportPdfs: (List<Uri>) -> Unit = { uris -> uris.firstOrNull()?.let(onImportPdf) },
     onClearPreview: () -> Unit,
     onConvertToDoc: (ParsedFilePreview) -> Unit,
     onExportPdf: (ParsedFilePreview) -> Unit,
@@ -122,12 +124,12 @@ fun UniversalFilesScreen(
     onOpenConverter: () -> Unit = {}
 ) {
     val openAnyLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { onOpenUri(it) } }
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) onOpenUris(uris) }
 
     val openPdfLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { onImportPdf(it) } }
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) onImportPdfs(uris) }
 
     Column(
         modifier = Modifier
