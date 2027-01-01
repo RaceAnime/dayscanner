@@ -47,6 +47,22 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle --no-daemon assembleRelease bundleRelease --stacktrace
 
+      - name: Verify zero network permissions in compiled APK
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          APK="app/build/outputs/apk/release/app-release.apk"
+          echo "=== Merged release manifest permissions ==="
+          MERGED="app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml"
+          grep -E "uses-permission" "$MERGED" || true
+          echo "=== aapt2 dump permissions (final APK) ==="
+          "$BT/aapt2" dump permissions "$APK" | tee /tmp/apk_perms.txt
+          if grep -qE "android\.permission\.(INTERNET|ACCESS_NETWORK_STATE)\b" /tmp/apk_perms.txt; then
+            echo "ERROR: Network permission leaked into final APK!"
+            exit 1
+          fi
+          echo "VERIFIED: Zero INTERNET / ACCESS_NETWORK_STATE permissions in release APK."
+          ls -lh "$APK"
+
       - name: Prepare release artifacts
         run: |
           mkdir -p dist

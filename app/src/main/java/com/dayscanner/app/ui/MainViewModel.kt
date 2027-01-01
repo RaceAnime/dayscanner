@@ -1526,7 +1526,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removePortraitBg(item: PassportPhotoItem, onReady: (String) -> Unit) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Refining cutout edges (${item.cutoutMode}) offline…") }
+            _state.update { it.copy(isBusy = true, busyMessage = "Running offline ORMBG 1024 cutout (${item.cutoutMode})…") }
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     // Decode FULL native resolution (up to 3200px) — never downscale before mask refinement!
@@ -1544,7 +1544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = false, busyMessage = "") }
             res.onSuccess { (path, st) ->
                 onReady(path)
-                toast("Cutout refined (${st.inputW}×${st.inputH}, mask ${st.maskW}×${st.maskH})!")
+                toast("${st.engineName} · ${st.inferenceMs} ms (${st.inputW}×${st.inputH})")
             }.onFailure { err ->
                 toast("BG removal failed: ${err.localizedMessage ?: "error"}")
             }

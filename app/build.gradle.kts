@@ -14,8 +14,8 @@ android {
         applicationId = "com.dayscanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6400
-        versionName = "6.4.0"
+        versionCode = 6500
+        versionName = "6.5.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -72,6 +72,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += "onnx"
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -106,7 +110,10 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:text-recognition-devanagari:16.0.1")
 
-    // Offline On-Device Selfie Segmentation (1-tap passport background removal, zero internet)
+    // Offline High-Accuracy Portrait Matting (ORMBG INT8 1024×1024 bundled in assets, Apache-2.0, zero internet)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
+
+    // Offline On-Device Selfie Segmentation (lightweight low-RAM fallback, zero internet)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // Offline Vector SVG Renderer (crisp vector import -> PDF/PNG/JPG, zero internet)

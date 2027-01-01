@@ -1,39 +1,41 @@
 package com.dayscanner.app.engine
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.segmentation.Segmentation
-import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
-import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.ArrayDeque
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
+import kotlin.math.cbrt
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * 100% offline on-device portrait background remover with studio-grade edge refinement.
+ * 100% offline on-device portrait background remover with studio-grade matting & edge refinement.
  *
- * Exact 7-step full-resolution pipeline (never blurs foreground RGB of face/eyes/hair!):
- *  1. Smooth Bilinear Upscale of ML Kit Selfie Segmentation float mask to FULL photo resolution.
- *  2. Edge-Aware Joint Bilateral Filter on the upscaled mask guided by the original RGB photo
- *     (eliminates stair-stepping while keeping ear, jawline, hair & shoulder contours razor-tight).
- *  3. Full-Res Soft Erosion / Choke (1–2 px inward) shaves off leftover pixelated background fringe.
- *  4. Soft Alpha Ramp via smoothstep(low, high, m) — zero hard binary 0/255 cutoff.
- *  5. Anti-Aliased Gaussian Feathering (~1–1.5 px radius scaled to width) strictly on the narrow
- *     alpha transition band (0.005..0.995).
- *  6. Inward Color Decontamination (Despill): replaces semi-transparent boundary RGB with nearby
- *     opaque foreground RGB + suppresses strong background spill (no blue/dark halo on white BG).
- *  7. Clean ARGB_8888 compositing onto solid background color — interior RGB stays 100% untouched!
+ * Primary model:
+ *  - ORMBG INT8 (`assets/models/ormbg_int8.onnx`, 44.32 MB, Apache-2.0, 1024×1024) on ONNX Runtime.
+ *  - Lightweight offline fallback: ML Kit Selfie Segmentation (only if ORMBG fails to load/run).
+ *
+ * Full-resolution edge refinement pipeline (never blurs foreground RGB of face/eyes/hair!):
+ *  1. High-resolution continuous soft alpha matte inference (1024×1024) off UI thread.
+ *  2. Detached background / noise island cleanup outside the main person silhouette.
+ *  3. Smooth bilinear upscale to FULL native photo resolution (zero nearest-neighbor).
+ *  4. Local Foreground vs. Background CIE-Lab color-similarity refinement strictly inside the
+ *     uncertain boundary band around ears, hairline, beard, jawline & neck (suppresses dark
+ *     doorway / brown gate chunks stuck behind the head without eating actual dark hair!).
+ *  5. Edge-aware Joint Bilateral Filter strictly on the alpha channel guided by full-res RGB.
+ *  6. Soft erosion/choke + smoothstep ramp (Soft / Auto / Tight) + trapped-pocket flood cleanup.
+ *  7. Narrow-band 3×3 Gaussian anti-aliasing strictly on the transition band (0.005..0.995).
+ *  8. Inward color decontamination (despill) on semi-transparent fringe pixels — zero halo on
+ *     White, Blue, Red, Gray, and Black backgrounds while interior RGB stays bit-for-bit untouched!
  */
 object BgRemover {
 
@@ -41,7 +43,9 @@ object BgRemover {
         val inputW: Int,
         val inputH: Int,
         val maskW: Int,
-        val maskH: Int
+        val maskH: Int,
+        val engineName: String = "ORMBG INT8 (1024)",
+        val inferenceMs: Long = 0L
     )
 
     data class CutoutResult(
@@ -55,23 +59,48 @@ object BgRemover {
         val low: Float,
         val high: Float,
         val erodeRadius: Int,
-        val despillStrength: Float
+        val despillStrength: Float,
+        val labStrength: Float
     ) {
-        SOFT("soft", "Soft", 0.30f, 0.70f, 1, 0.45f),
-        AUTO("auto", "Auto", 0.40f, 0.74f, 1, 0.70f),
-        TIGHT("tight", "Tight", 0.50f, 0.80f, 2, 0.90f);
+        SOFT("soft", "Soft", 0.24f, 0.68f, 0, 0.48f, 0.45f),
+        AUTO("auto", "Auto", 0.34f, 0.72f, 1, 0.72f, 0.78f),
+        TIGHT("tight", "Tight", 0.46f, 0.78f, 2, 0.92f, 1.00f);
 
         companion object {
             fun fromId(id: String): CutoutMode = entries.firstOrNull { it.id == id } ?: AUTO
         }
     }
 
-    private val segmenter by lazy {
-        val options = SelfieSegmenterOptions.Builder()
-            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-            .enableRawSizeMask()
-            .build()
-        Segmentation.getClient(options)
+    @Volatile private var appContext: Context? = null
+    @Volatile private var primaryEngine: OrmbgOnnxEngine? = null
+    @Volatile private var fallbackEngine: MlKitSelfieFallbackEngine? = null
+
+    /** Fast sRGB [0..255] -> linear [0..1] lookup table for CIE-Lab color comparison. */
+    private val srgbToLinear = FloatArray(256) { i ->
+        val c = i / 255f
+        if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
+    }
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun getPrimaryEngine(): OrmbgOnnxEngine? {
+        val ctx = appContext ?: return null
+        return primaryEngine ?: synchronized(this) {
+            primaryEngine ?: OrmbgOnnxEngine(ctx).also { primaryEngine = it }
+        }
+    }
+
+    private fun getFallbackEngine(): MlKitSelfieFallbackEngine {
+        return fallbackEngine ?: synchronized(this) {
+            fallbackEngine ?: MlKitSelfieFallbackEngine().also { fallbackEngine = it }
+        }
+    }
+
+    /** Frees cached ONNX Runtime native session memory when the app goes to background under pressure. */
+    fun releaseModelMemory() {
+        primaryEngine?.close()
     }
 
     suspend fun removeBackgroundToTransparent(
@@ -80,37 +109,42 @@ object BgRemover {
     ): Bitmap = removeBackgroundWithStats(source, mode).bitmap
 
     /**
-     * Returns a clean, halo-free transparent ARGB_8888 cutout bitmap at FULL source resolution
-     * alongside input/mask dimensions for transparency and verification.
+     * Runs the primary bundled offline matting model (ORMBG INT8 1024×1024) with automatic
+     * offline fallback to ML Kit Selfie Segmentation if ORMBG cannot initialize on this device.
      */
     suspend fun removeBackgroundWithStats(
         source: Bitmap,
-        mode: CutoutMode = CutoutMode.AUTO
+        mode: CutoutMode = CutoutMode.AUTO,
+        forceFallback: Boolean = false
     ): CutoutResult {
         val argbSrc = if (source.config == Bitmap.Config.ARGB_8888) source
         else source.copy(Bitmap.Config.ARGB_8888, false)
 
-        val mask = suspendCancellableCoroutine { cont ->
-            val input = InputImage.fromBitmap(argbSrc, 0)
-            segmenter.process(input)
-                .addOnSuccessListener { result -> cont.resume(result) }
-                .addOnFailureListener { err -> cont.resumeWithException(err) }
+        val matte: RawAlphaMatte = if (!forceFallback) {
+            val ormbg = getPrimaryEngine()
+            if (ormbg != null) {
+                runCatching { ormbg.predictAlphaMatte(argbSrc) }
+                    .getOrElse { getFallbackEngine().predictAlphaMatte(argbSrc) }
+            } else {
+                getFallbackEngine().predictAlphaMatte(argbSrc)
+            }
+        } else {
+            getFallbackEngine().predictAlphaMatte(argbSrc)
         }
 
         val w = argbSrc.width
         val h = argbSrc.height
-        val mw = mask.width
-        val mh = mask.height
-        val buf = mask.buffer
-        buf.rewind()
+        val mw = matte.width
+        val mh = matte.height
+        val rawConf = matte.alpha
 
-        val rawConf = FloatArray(mw * mh)
-        for (i in rawConf.indices) {
-            rawConf[i] = buf.float.coerceIn(0f, 1f)
-        }
-
-        // Largest-connected-component filter on the raw mask removes stray floating wall/frame blobs
-        val keepRaw = largestComponentKeepMask(rawConf, mw, mh, threshold = (mode.low - 0.10f).coerceAtLeast(0.18f))
+        // Step 2: Detached background / noise island cleanup on raw probability mask
+        val keepRaw = largestComponentKeepMask(
+            rawConf,
+            mw,
+            mh,
+            threshold = (mode.low - 0.08f).coerceAtLeast(0.16f)
+        )
         if (keepRaw != null) {
             for (i in rawConf.indices) {
                 if (!keepRaw[i]) rawConf[i] = 0f
@@ -122,18 +156,29 @@ object BgRemover {
         argbSrc.getPixels(srcPixels, 0, w, 0, 0, w, h)
         if (argbSrc !== source) argbSrc.recycle()
 
-        // Step 1: Smooth bilinear upscale of the raw float probability mask to FULL image resolution (w x h)
+        // Step 3: Smooth bilinear upscale of continuous soft matte to FULL native resolution
         val upscaledMask = upscaleMaskBilinear(rawConf, mw, mh, w, h)
 
-        // Step 2: Edge-aware joint bilateral filter on the upscaled mask guided by the original RGB photo
-        //         (stops stair-stepping along shoulder slope, ear & jawline while locking to real edges!)
-        val guideRadius = (max(w, h) / 480f).roundToInt().coerceIn(2, 4)
-        val guidedMask = jointBilateralRefineMask(upscaledMask, srcPixels, w, h, radius = guideRadius)
+        // Step 4: Local Foreground vs. Background CIE-Lab color-similarity refinement strictly in the
+        //         uncertain boundary band around ears, hairline, beard, jawline & neck.
+        //         Suppresses dark doorway / brown gate chunks stuck behind the head while preserving
+        //         real dark hair and warm skin contours.
+        val colorRefinedMask = refineBoundaryByLocalLabSimilarity(
+            mask = upscaledMask,
+            rgb = srcPixels,
+            w = w,
+            h = h,
+            strength = mode.labStrength
+        )
 
-        // Step 3: Full-resolution soft erosion / choke (1–2 px inward) shaves off leftover BG fringe pixels
+        // Step 5: Edge-aware joint bilateral filter strictly on the alpha mask guided by RGB photo
+        val guideRadius = (max(w, h) / 520f).roundToInt().coerceIn(2, 4)
+        val guidedMask = jointBilateralRefineMask(colorRefinedMask, srcPixels, w, h, radius = guideRadius)
+
+        // Step 6: Soft inward erosion/choke (0–2 px) shaves off leftover BG fringe pixels
         val chokedMask = softErodeMask(guidedMask, w, h, radius = mode.erodeRadius)
 
-        // Sample median background RGB from confident background pixels (for mild spill detection only)
+        // Sample median background RGB from confident background pixels (for trapped-pocket flood + spill fallback)
         val bgRs = ArrayList<Int>(512)
         val bgGs = ArrayList<Int>(512)
         val bgBs = ArrayList<Int>(512)
@@ -144,7 +189,7 @@ object BgRemover {
             val rowOff = sy * w
             var sx = 0
             while (sx < w) {
-                if (chokedMask[rowOff + sx] < 0.10f) {
+                if (chokedMask[rowOff + sx] < 0.08f) {
                     val px = srcPixels[rowOff + sx]
                     bgRs.add((px shr 16) and 0xFF)
                     bgGs.add((px shr 8) and 0xFF)
@@ -159,7 +204,7 @@ object BgRemover {
         val bgG = if (hasBgModel) { bgGs.sort(); bgGs[bgGs.size / 2] } else 255
         val bgB = if (hasBgModel) { bgBs.sort(); bgBs[bgBs.size / 2] } else 255
 
-        // Step 3b: Remove stuck/trapped white or gray background pockets near ears, hairline, neck & collar!
+        // Remove trapped white/gray/doorway pockets clinging around ears, hair wisps, neck & collar
         if (hasBgModel) {
             clearTrappedBackgroundPockets(
                 mask = chokedMask,
@@ -173,40 +218,36 @@ object BgRemover {
             )
         }
 
-        // Step 4: Soft alpha ramp via smoothstep(low, high, m) — zero hard binary threshold!
+        // Smoothstep soft alpha ramp — zero hard binary 0/255 cutoff!
         val alphaBuf = FloatArray(w * h)
-        val rampSpan = (mode.high - mode.low).coerceAtLeast(0.14f)
+        val rampSpan = (mode.high - mode.low).coerceAtLeast(0.16f)
         for (i in alphaBuf.indices) {
             var prob = chokedMask[i]
-            if (hasBgModel && prob in (mode.low - 0.06f)..0.82f) {
+            if (hasBgModel && prob in (mode.low - 0.05f)..0.78f) {
                 val px = srcPixels[i]
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                val dr = (r - bgR).toFloat()
-                val dg = (g - bgG).toFloat()
-                val db = (b - bgB).toFloat()
+                val dr = (((px shr 16) and 0xFF) - bgR).toFloat()
+                val dg = (((px shr 8) and 0xFF) - bgG).toFloat()
+                val db = ((px and 0xFF) - bgB).toFloat()
                 val dist = sqrt(dr * dr + dg * dg + db * db)
-                val simCut = 38f + mode.despillStrength * 28f
+                val simCut = 34f + mode.despillStrength * 24f
                 if (dist < simCut) {
                     val suppress = (1f - dist / simCut) * mode.despillStrength *
-                        (1f - ((prob - mode.low) / 0.45f).coerceIn(0f, 1f))
-                    prob = (prob - suppress * 0.42f).coerceAtLeast(0f)
+                        (1f - ((prob - mode.low) / 0.42f).coerceIn(0f, 1f))
+                    prob = (prob - suppress * 0.36f).coerceAtLeast(0f)
                 }
             }
             val t = ((prob - mode.low) / rampSpan).coerceIn(0f, 1f)
             alphaBuf[i] = t * t * (3f - 2f * t)
         }
 
-        // Step 5: Subtle anti-aliased Gaussian feather strictly on the narrow alpha transition band
-        //         (~1–1.5 px radius scaled slightly to width; NEVER touches RGB pixels!)
+        // Step 7: Subtle anti-aliased Gaussian feather strictly on the narrow alpha transition band
         val featherPasses = if (w >= 1400) 2 else 1
         var featheredAlpha = alphaBuf
         repeat(featherPasses) {
             featheredAlpha = featherAlphaEdgeBand(featheredAlpha, w, h)
         }
 
-        // Step 6: Inward color decontamination (despill) ONLY on semi-transparent boundary pixels
+        // Step 8: Inward color decontamination (despill) ONLY on semi-transparent boundary pixels
         //         (0.02 < alpha < 0.96). Interior opaque RGB pixels are copied BIT-FOR-BIT untouched!
         val outPixels = IntArray(w * h)
         val searchR = if (w >= 1400) 5 else 3
@@ -261,8 +302,7 @@ object BgRemover {
                         val fgR = sumR / sumW
                         val fgG = sumG / sumW
                         val fgB = sumB / sumW
-                        // Blend toward clean inward foreground color strongest near outer fringe
-                        val pull = ((1f - aF) * mode.despillStrength).coerceIn(0f, 0.85f)
+                        val pull = ((1f - aF) * mode.despillStrength).coerceIn(0f, 0.88f)
                         r = r * (1f - pull) + fgR * pull
                         g = g * (1f - pull) + fgG * pull
                         b = b * (1f - pull) + fgB * pull
@@ -284,7 +324,155 @@ object BgRemover {
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(outPixels, 0, w, 0, 0, w, h)
-        return CutoutResult(out, CutoutStats(w, h, mw, mh))
+        return CutoutResult(
+            bitmap = out,
+            stats = CutoutStats(
+                inputW = w,
+                inputH = h,
+                maskW = mw,
+                maskH = mh,
+                engineName = matte.engineName,
+                inferenceMs = matte.inferenceMs
+            )
+        )
+    }
+
+    /**
+     * Local Foreground vs. Background CIE-Lab color-similarity refinement.
+     *
+     * Runs strictly inside the uncertain boundary band (0.06 < m < 0.90) around ears, hairline,
+     * beard, jawline & neck. Compares each candidate pixel in perceptual CIE-Lab space against:
+     *   - local inner foreground swatches (m >= 0.88 — captures dark hair, skin, beard, collar)
+     *   - local outer background swatches (m <= 0.14 — captures dark doorway, brown shutter, wall)
+     * Smoothly suppresses pixels that strongly match the outer background cluster while staying
+     * clearly separated from local inner foreground, eliminating stuck chunks behind ears/hair
+     * without eating into actual dark hair!
+     */
+    private fun refineBoundaryByLocalLabSimilarity(
+        mask: FloatArray,
+        rgb: IntArray,
+        w: Int,
+        h: Int,
+        strength: Float
+    ): FloatArray {
+        if (strength <= 0.01f) return mask
+        val out = mask.copyOf()
+
+        val radius = (max(w, h) / 48f).roundToInt().coerceIn(16, 40)
+        val stride = max(2, radius / 5)
+        val maxSamples = 14
+        val fgL = FloatArray(maxSamples); val fgA = FloatArray(maxSamples); val fgB = FloatArray(maxSamples)
+        val bgL = FloatArray(maxSamples); val bgA = FloatArray(maxSamples); val bgB = FloatArray(maxSamples)
+
+        // Thresholds in CIE-Lab Delta-E units (tuned carefully so dark hair next to dark doorway stays safe)
+        val bgMatchMax = 16f + strength * 10f      // must genuinely match local outer BG cluster
+        val sepMargin = 10f - strength * 3.5f      // dFg must clearly exceed dBg
+        val fgSafeCut = 9.5f                       // never suppress if pixel closely matches inner FG hair/skin
+
+        for (y in 0 until h) {
+            val row = y * w
+            val yMin = max(0, y - radius)
+            val yMax = min(h - 1, y + radius)
+            for (x in 0 until w) {
+                val idx = row + x
+                val m = mask[idx]
+                if (m <= 0.06f || m >= 0.90f) continue
+
+                val xMin = max(0, x - radius)
+                val xMax = min(w - 1, x + radius)
+
+                var fgCount = 0
+                var bgCount = 0
+                var ny = yMin
+                while (ny <= yMax && (fgCount < maxSamples || bgCount < maxSamples)) {
+                    val nRow = ny * w
+                    var nx = xMin
+                    while (nx <= xMax) {
+                        val nIdx = nRow + nx
+                        val nm = mask[nIdx]
+                        if (nm >= 0.88f && fgCount < maxSamples) {
+                            val px = rgb[nIdx]
+                            val l = srgbToLinear[(px shr 16) and 0xFF]
+                            val g = srgbToLinear[(px shr 8) and 0xFF]
+                            val b = srgbToLinear[px and 0xFF]
+                            fgL[fgCount] = rgbLinearToL(l, g, b)
+                            fgA[fgCount] = rgbLinearToA(l, g, b)
+                            fgB[fgCount] = rgbLinearToB(l, g, b)
+                            fgCount++
+                        } else if (nm <= 0.14f && bgCount < maxSamples) {
+                            val px = rgb[nIdx]
+                            val l = srgbToLinear[(px shr 16) and 0xFF]
+                            val g = srgbToLinear[(px shr 8) and 0xFF]
+                            val b = srgbToLinear[px and 0xFF]
+                            bgL[bgCount] = rgbLinearToL(l, g, b)
+                            bgA[bgCount] = rgbLinearToA(l, g, b)
+                            bgB[bgCount] = rgbLinearToB(l, g, b)
+                            bgCount++
+                        }
+                        if (fgCount >= maxSamples && bgCount >= maxSamples) break
+                        nx += stride
+                    }
+                    ny += stride
+                }
+
+                if (fgCount < 3 || bgCount < 3) continue
+
+                val cpx = rgb[idx]
+                val cr = srgbToLinear[(cpx shr 16) and 0xFF]
+                val cg = srgbToLinear[(cpx shr 8) and 0xFF]
+                val cb = srgbToLinear[cpx and 0xFF]
+                val cL = rgbLinearToL(cr, cg, cb)
+                val cA = rgbLinearToA(cr, cg, cb)
+                val cB = rgbLinearToB(cr, cg, cb)
+
+                var minFgSq = Float.MAX_VALUE
+                for (i in 0 until fgCount) {
+                    val dl = cL - fgL[i]; val da = cA - fgA[i]; val db = cB - fgB[i]
+                    val dSq = dl * dl + da * da + db * db
+                    if (dSq < minFgSq) minFgSq = dSq
+                }
+                val dFg = sqrt(minFgSq)
+                if (dFg < fgSafeCut) continue // strongly matches local inner hair/skin/collar — protect!
+
+                var minBgSq = Float.MAX_VALUE
+                for (i in 0 until bgCount) {
+                    val dl = cL - bgL[i]; val da = cA - bgA[i]; val db = cB - bgB[i]
+                    val dSq = dl * dl + da * da + db * db
+                    if (dSq < minBgSq) minBgSq = dSq
+                }
+                val dBg = sqrt(minBgSq)
+
+                val diff = dFg - dBg
+                if (dBg < bgMatchMax && diff > sepMargin) {
+                    val bgConfidence = (1f - dBg / bgMatchMax).coerceIn(0f, 1f)
+                    val marginConfidence = ((diff - sepMargin) / 14f).coerceIn(0f, 1f)
+                    val bandWeight = (1f - (m - 0.15f) / 0.78f).coerceIn(0.20f, 1f)
+                    val suppress = (bgConfidence * marginConfidence * strength * bandWeight * 0.92f).coerceIn(0f, 0.95f)
+                    out[idx] = (m * (1f - suppress)).coerceIn(0f, 1f)
+                }
+            }
+        }
+        return out
+    }
+
+    // Fast inline sRGB-linear -> CIE-Lab (D65) helpers
+    private fun labF(t: Float): Float = if (t > 0.008856f) cbrt(t) else (7.787f * t) + (16f / 116f)
+
+    private fun rgbLinearToL(r: Float, g: Float, b: Float): Float {
+        val y = 0.2126729f * r + 0.7151522f * g + 0.0721750f * b
+        return 116f * labF(y) - 16f
+    }
+
+    private fun rgbLinearToA(r: Float, g: Float, b: Float): Float {
+        val x = (0.4124564f * r + 0.3575761f * g + 0.1804375f * b) / 0.95047f
+        val y = 0.2126729f * r + 0.7151522f * g + 0.0721750f * b
+        return 500f * (labF(x) - labF(y))
+    }
+
+    private fun rgbLinearToB(r: Float, g: Float, b: Float): Float {
+        val y = 0.2126729f * r + 0.7151522f * g + 0.0721750f * b
+        val z = (0.0193339f * r + 0.1191920f * g + 0.9503041f * b) / 1.08883f
+        return 200f * (labF(y) - labF(z))
     }
 
     /** Smooth bilinear interpolation upscaling float mask (mw x mh) -> (dstW x dstH). */
@@ -316,7 +504,7 @@ object BgRemover {
 
     /**
      * Removes trapped white/gray/wall background pockets clinging around ears, hair wisps,
-     * neck & collar using a soft color-distance flood from outer background pixels.
+     * neck & collar using a soft color-distance flood seeded from confident outer background pixels.
      */
     private fun clearTrappedBackgroundPockets(
         mask: FloatArray,
@@ -328,7 +516,7 @@ object BgRemover {
         bgB: Int,
         despillStrength: Float
     ) {
-        val tol = 34f + despillStrength * 26f
+        val tol = 32f + despillStrength * 24f
         val queue = ArrayDeque<Int>(w * 2)
         val visited = BooleanArray(w * h)
 
@@ -361,26 +549,26 @@ object BgRemover {
             val db = (px and 0xFF) - bgB
             val dist = sqrt((dr * dr + dg * dg + db * db).toFloat())
             val softFade = (dist / tol).coerceIn(0f, 1f)
-            if (mask[p] < 0.84f) mask[p] *= softFade * softFade
+            if (mask[p] < 0.82f) mask[p] *= softFade * softFade
 
             val x = p % w
             val y = p / w
-            if (x > 0 && !visited[p - 1] && mask[p - 1] < 0.84f) {
+            if (x > 0 && !visited[p - 1] && mask[p - 1] < 0.82f) {
                 val n = rgb[p - 1]
                 val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
                 if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p - 1] = true; queue.add(p - 1) }
             }
-            if (x + 1 < w && !visited[p + 1] && mask[p + 1] < 0.84f) {
+            if (x + 1 < w && !visited[p + 1] && mask[p + 1] < 0.82f) {
                 val n = rgb[p + 1]
                 val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
                 if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p + 1] = true; queue.add(p + 1) }
             }
-            if (y > 0 && !visited[p - w] && mask[p - w] < 0.84f) {
+            if (y > 0 && !visited[p - w] && mask[p - w] < 0.82f) {
                 val n = rgb[p - w]
                 val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
                 if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p - w] = true; queue.add(p - w) }
             }
-            if (y + 1 < h && !visited[p + w] && mask[p + w] < 0.84f) {
+            if (y + 1 < h && !visited[p + w] && mask[p + w] < 0.82f) {
                 val n = rgb[p + w]
                 val ndr = ((n shr 16) and 0xFF) - bgR; val ndg = ((n shr 8) and 0xFF) - bgG; val ndb = (n and 0xFF) - bgB
                 if (sqrt((ndr * ndr + ndg * ndg + ndb * ndb).toFloat()) < tol) { visited[p + w] = true; queue.add(p + w) }
@@ -389,9 +577,9 @@ object BgRemover {
     }
 
     /**
-     * Fast edge-aware joint bilateral filter on the upscaled float mask, guided strictly by
-     * the original RGB photo. Only processes uncertain edge pixels (0.01 < m < 0.99 or neighbors
-     * differ) so interior & background stay blazing fast while jagged contours snap cleanly!
+     * Fast edge-aware joint bilateral filter strictly on the upscaled float mask, guided by the
+     * original RGB photo. Skips confident solid interior & empty background for speed while snapping
+     * contours cleanly to ears, jawline, hair wisps & shoulders.
      */
     private fun jointBilateralRefineMask(
         mask: FloatArray,
@@ -401,10 +589,8 @@ object BgRemover {
         radius: Int
     ): FloatArray {
         val out = mask.copyOf()
-        val sigmaColorSq2 = 2f * 26f * 26f // tight RGB color affinity locks to clothing/skin/hair edge
+        val sigmaColorSq2 = 2f * 26f * 26f
         val sigmaSpaceSq2 = 2f * (radius * 0.85f) * (radius * 0.85f)
-        val stride = 1
-        // Precompute spatial Gaussian weights
         val side = radius * 2 + 1
         val spaceW = FloatArray(side * side)
         for (dy in -radius..radius) {
@@ -421,9 +607,7 @@ object BgRemover {
             for (x in 0 until w) {
                 val idx = row + x
                 val c = mask[idx]
-                // Fast skip confident solid interior or pure empty background
                 if (c < 0.008f || c > 0.992f) {
-                    // Check quick immediate neighbors so thin edge borders still get smoothed
                     val l = if (x > 0) mask[idx - 1] else c
                     val r = if (x + 1 < w) mask[idx + 1] else c
                     val u = if (y > 0) mask[idx - w] else c
@@ -454,9 +638,9 @@ object BgRemover {
                         val wt = spaceW[swOff + (nx - x + radius)] * exp(-(cDistSq / sigmaColorSq2)).toFloat()
                         sum += mask[nRow + nx] * wt
                         wSum += wt
-                        nx += stride
+                        nx++
                     }
-                    ny += stride
+                    ny++
                 }
                 out[idx] = if (wSum > 0f) (sum / wSum).coerceIn(0f, 1f) else c
             }
@@ -489,8 +673,7 @@ object BgRemover {
                     }
                     ny++
                 }
-                // Soft blend preserves smooth anti-aliasing while pulling fringe inward by ~1–2 px
-                out[idx] = minV * 0.58f + c * 0.42f
+                out[idx] = minV * 0.56f + c * 0.44f
             }
         }
         return out
@@ -518,7 +701,7 @@ object BgRemover {
     private fun largestComponentKeepMask(conf: FloatArray, mw: Int, mh: Int, threshold: Float): BooleanArray? {
         val total = mw * mh
         if (total == 0) return null
-        val maxSide = 220
+        val maxSide = 256
         val step = max(1, max(mw, mh) / maxSide)
         val sw = (mw + step - 1) / step
         val sh = (mh + step - 1) / step
@@ -616,7 +799,6 @@ object BgRemover {
             out
         } else src
 
-        // Pure unsharp mask (denoise = false) keeps skin, eyes, eyebrows & hair razor sharp!
         if (sh > 0.02f) {
             val sharp = ImageProcessor.deblurAndClean(working, strength = sh.coerceIn(0f, 1f), denoise = false)
             if (working != src) working.recycle()
