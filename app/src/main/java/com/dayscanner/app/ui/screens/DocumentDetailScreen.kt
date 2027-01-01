@@ -121,6 +121,7 @@ fun DocumentDetailScreen(
     onBack: () -> Unit,
     onAddPageScan: () -> Unit,
     onEditPage: (String) -> Unit,
+    onAnnotatePage: (String) -> Unit = {},
     onOcrPage: (String) -> Unit,
     onSignPage: (String) -> Unit,
     onRotatePage: (String) -> Unit,
@@ -715,11 +716,11 @@ fun DocumentDetailScreen(
                     QuickActionOrb(Icons.Rounded.CropRotate, "Edit", modifier = Modifier.weight(1f)) {
                         currentPage?.let { onEditPage(it.id) }
                     }
+                    QuickActionOrb(Icons.Rounded.AutoAwesome, "Studio", accent = Color(0xFF0284C7), containerColor = Color(0xFFE0F2FE), modifier = Modifier.weight(1f)) {
+                        currentPage?.let { onAnnotatePage(it.id) }
+                    }
                     QuickActionOrb(Icons.Rounded.Dashboard, "Collage", accent = Color(0xFF4F46E5), containerColor = Color(0xFFE0E7FF), modifier = Modifier.weight(1f)) {
                         onOpenCollage(doc.pages.map { it.processedPath })
-                    }
-                    QuickActionOrb(Icons.Rounded.RotateRight, "Rotate", accent = Color(0xFF0284C7), containerColor = Color(0xFFE0F2FE), modifier = Modifier.weight(1f)) {
-                        currentPage?.let { onRotatePage(it.id) }
                     }
                     QuickActionOrb(Icons.Rounded.TextFields, "OCR", accent = Color(0xFF0D9488), containerColor = Color(0xFFCCFBF1), modifier = Modifier.weight(1f)) {
                         currentPage?.let { onOcrPage(it.id) }

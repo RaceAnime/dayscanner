@@ -222,12 +222,15 @@ object PassportSheetRenderer {
         item: PassportPhotoItem,
         targetW: Int,
         targetH: Int,
-        showOriginalOnly: Boolean = false
+        showOriginalOnly: Boolean = false,
+        maxDecodeDim: Int = 3600
     ): Bitmap? {
         val safeW = targetW.coerceAtLeast(16)
         val safeH = targetH.coerceAtLeast(16)
         val srcPath = if (!showOriginalOnly && item.useCutout && item.cutoutPath != null) item.cutoutPath else item.originalPath
-        val decodeMax = max(safeW, safeH).coerceIn(480, 2200)
+        // CRITICAL: Never prematurely downscale to preview/passport box size (e.g. 460–531px) BEFORE
+        // cropping, zooming & compositing! Keep full native resolution throughout the pipeline.
+        val decodeMax = if (maxDecodeDim < 1000) maxDecodeDim else max(2400, max(safeW, safeH)).coerceAtMost(maxDecodeDim)
         val raw = ImageProcessor.decodeSampled(srcPath, decodeMax) ?: return null
         val toned = if (showOriginalOnly) {
             raw

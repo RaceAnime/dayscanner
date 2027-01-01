@@ -139,6 +139,7 @@ fun PassportStudioScreen(
     onBack: () -> Unit,
     onImportPhotos: (List<Uri>, (List<String>) -> Unit) -> Unit,
     onRemoveBackground: (PassportPhotoItem, (String) -> Unit) -> Unit,
+    onUpscalePhoto: (PassportPhotoItem, Int, Boolean, (String, String?) -> Unit) -> Unit = { _, _, _, _ -> },
     onSavePortraitToGallery: (PassportPhotoItem) -> Unit,
     onExportSheet: (List<PassportPhotoItem>, PassportSheetOptions, String) -> Unit
 ) {
@@ -175,6 +176,13 @@ fun PassportStudioScreen(
                 val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
                 onRemoveBackground(latest) { cutoutPath ->
                     updateItem(editingItem.id) { it.copy(cutoutPath = cutoutPath, useCutout = true) }
+                }
+            },
+            onUpscale = { scale, sharpen, onDone ->
+                val latest = items.firstOrNull { it.id == editingItem.id } ?: editingItem
+                onUpscalePhoto(latest, scale, sharpen) { newOrig, newCut ->
+                    updateItem(editingItem.id) { it.copy(originalPath = newOrig, cutoutPath = newCut) }
+                    onDone()
                 }
             },
             onSavePortrait = {
@@ -311,7 +319,8 @@ fun PassportStudioScreen(
                                 PassportSheetRenderer.renderCroppedPortrait(
                                     item,
                                     220,
-                                    ((item.heightMm / item.widthMm) * 220).roundToInt().coerceIn(100, 420)
+                                    ((item.heightMm / item.widthMm) * 220).roundToInt().coerceIn(100, 420),
+                                    maxDecodeDim = 640
                                 )
                             }
                             GlassCard(shape = RoundedCornerShape(20.dp), strong = true, contentPadding = PaddingValues(12.dp), modifier = Modifier.fillMaxWidth()) {
@@ -600,10 +609,15 @@ private fun PassportPhotoEditorView(
     onBack: () -> Unit,
     onUpdate: ((PassportPhotoItem) -> PassportPhotoItem) -> Unit,
     onRemoveBg: () -> Unit,
+    onUpscale: (Int, Boolean, () -> Unit) -> Unit = { _, _, _ -> },
     onSavePortrait: () -> Unit
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var showOriginal by remember { mutableStateOf(false) }
+    var upscaleScale by remember { mutableIntStateOf(2) }
+    var upscaleSharpen by remember { mutableStateOf(true) }
+    var prevOrigPath by remember { mutableStateOf<String?>(null) }
+    var prevCutPath by remember { mutableStateOf<String?>(null) }
     var wText by remember(item.widthMm) { mutableStateOf(item.widthMm.roundToInt().toString()) }
     var hText by remember(item.heightMm) { mutableStateOf(item.heightMm.roundToInt().toString()) }
     val latestOnUpdate by rememberUpdatedState(onUpdate)
@@ -632,8 +646,8 @@ private fun PassportPhotoEditorView(
     ) {
         PassportSheetRenderer.renderCroppedPortrait(
             item = item,
-            targetW = 460,
-            targetH = (460 / aspect).roundToInt().coerceIn(220, 760),
+            targetW = 720,
+            targetH = (720 / aspect).roundToInt().coerceIn(360, 1200),
             showOriginalOnly = showOriginal
         )
     }
@@ -802,7 +816,7 @@ private fun PassportPhotoEditorView(
                             }
                         }
                     }
-                    SliderRow("Deblur ${(item.sharpness * 100).roundToInt()}%", item.sharpness, 0f..1f) { v ->
+                    SliderRow("Clarity ${(item.sharpness * 100).roundToInt()}%", item.sharpness, 0f..1f) { v ->
                         onUpdate { it.copy(sharpness = v) }
                     }
                     SliderRow("Contrast ${String.format("%.1f", item.contrast)}", item.contrast, 0.7f..1.5f) { v ->
@@ -816,6 +830,41 @@ private fun PassportPhotoEditorView(
                     }
                     SliderRow("Warmth ${item.warmth.roundToInt()}", item.warmth, -30f..30f) { v ->
                         onUpdate { it.copy(warmth = v) }
+                    }
+                }
+            }
+
+            // Offline Image Upscaler (2x / 4x bicubic + optional Restore/Sharpen + Undo)
+            GlassCard(shape = RoundedCornerShape(20.dp), strong = true, contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Offline Upscale", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        if (prevOrigPath != null) {
+                            GlassChip("Undo", false) {
+                                val po = prevOrigPath; val pc = prevCutPath
+                                if (po != null) onUpdate { it.copy(originalPath = po, cutoutPath = pc) }
+                                prevOrigPath = null; prevCutPath = null
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        GlassChip("2×", upscaleScale == 2) { upscaleScale = 2 }
+                        GlassChip("4×", upscaleScale == 4) { upscaleScale = 4 }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Text("Sharpen", fontSize = 11.sp)
+                            Spacer(Modifier.width(4.dp))
+                            Switch(checked = upscaleSharpen, onCheckedChange = { upscaleSharpen = it })
+                        }
+                        CyanGradientButton(
+                            text = "Upscale ${upscaleScale}×",
+                            icon = Icons.Rounded.AutoFixHigh,
+                            modifier = Modifier.height(38.dp),
+                            onClick = {
+                                prevOrigPath = item.originalPath
+                                prevCutPath = item.cutoutPath
+                                onUpscale(upscaleScale, upscaleSharpen) {}
+                            }
+                        )
                     }
                 }
             }

@@ -91,6 +91,7 @@ import com.dayscanner.app.ui.screens.IdCardCollageScreen
 import com.dayscanner.app.ui.screens.OcrScreen
 import com.dayscanner.app.ui.screens.PageEditorScreen
 import com.dayscanner.app.ui.screens.PassportStudioScreen
+import com.dayscanner.app.ui.screens.PdfAnnotatorScreen
 import com.dayscanner.app.ui.screens.PdfToolsScreen
 import com.dayscanner.app.ui.screens.SettingsScreen
 import com.dayscanner.app.ui.screens.SignatureScreen
@@ -263,6 +264,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
     BackHandler(enabled = state.route != AppRoute.Home) {
         when (val r = state.route) {
             is AppRoute.PageEditor -> vm.navigate(AppRoute.DocDetail(r.docId))
+            is AppRoute.PdfAnnotator -> vm.navigate(AppRoute.DocDetail(r.docId))
             is AppRoute.Ocr -> vm.navigate(AppRoute.DocDetail(r.docId))
             is AppRoute.FileHub -> {
                 if (state.filePreview != null) vm.clearFilePreview()
@@ -366,6 +368,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                             onBack = { vm.navigate(AppRoute.Home) },
                             onAddPageScan = { launchScanner(doc.id) },
                             onEditPage = { pageId -> vm.navigate(AppRoute.PageEditor(doc.id, pageId)) },
+                            onAnnotatePage = { pageId -> vm.navigate(AppRoute.PdfAnnotator(doc.id, pageId)) },
                             onOcrPage = { pageId -> vm.navigate(AppRoute.Ocr(doc.id, pageId)) },
                             onSignPage = { pageId -> vm.navigate(AppRoute.Signature(doc.id, pageId)) },
                             onRotatePage = { pageId -> vm.rotatePageQuick(doc.id, pageId) },
@@ -433,6 +436,20 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                             onApplyCrop = { pageId, corners, rotDeg, onDone ->
                                 vm.applyPerspectiveCrop(doc.id, pageId, corners, rotDeg, onDone)
                             }
+                        )
+                    } else {
+                        vm.navigate(AppRoute.Home)
+                    }
+                }
+                is AppRoute.PdfAnnotator -> {
+                    val doc = state.documents.firstOrNull { it.id == r.docId }
+                    val page = doc?.pages?.firstOrNull { it.id == r.pageId }
+                    if (doc != null && page != null) {
+                        PdfAnnotatorScreen(
+                            page = page,
+                            signatures = state.signatures,
+                            onBack = { vm.navigate(AppRoute.DocDetail(doc.id)) },
+                            onCommitBitmap = { baked -> vm.saveAnnotatedPageBitmap(doc.id, page.id, baked) }
                         )
                     } else {
                         vm.navigate(AppRoute.Home)
@@ -506,6 +523,7 @@ private fun DayscannerRoot(activity: Activity, vm: MainViewModel) {
                         onBack = { vm.navigate(AppRoute.Home) },
                         onImportPhotos = vm::copyPassportUris,
                         onRemoveBackground = vm::removePortraitBg,
+                        onUpscalePhoto = vm::upscalePassportPhoto,
                         onSavePortraitToGallery = vm::savePortraitToGallery,
                         onExportSheet = vm::exportPassportSheet
                     )

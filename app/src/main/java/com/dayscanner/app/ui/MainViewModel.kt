@@ -63,6 +63,7 @@ sealed class AppRoute {
     data object Home : AppRoute()
     data class DocDetail(val docId: String) : AppRoute()
     data class PageEditor(val docId: String, val pageId: String) : AppRoute()
+    data class PdfAnnotator(val docId: String, val pageId: String) : AppRoute()
     data class Ocr(val docId: String, val pageId: String) : AppRoute()
     data class Signature(val attachDocId: String? = null, val attachPageId: String? = null) : AppRoute()
     data object PdfTools : AppRoute()
@@ -1497,11 +1498,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun copyPassportUris(uris: List<Uri>, onReady: (List<String>) -> Unit) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Loading ${uris.size} photo(s)…") }
+            _state.update { it.copy(isBusy = true, busyMessage = "Loading ${uris.size} photo(s) at full resolution…") }
             val paths = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
-                    val dest = File(repo.cameraCacheDir, "pp_${System.currentTimeMillis()}_${UUID.randomUUID()}.jpg")
-                    if (ImageProcessor.copyUriToFile(appContext(), uri, dest, 2600)) dest.absolutePath else null
+                    // Save lossless PNG at full resolution (up to 3600px) so no lossy JPEG intermediate pass occurs!
+                    val tmp = File(repo.cameraCacheDir, "pp_tmp_${System.currentTimeMillis()}_${UUID.randomUUID()}.bin")
+                    val dest = File(repo.cameraCacheDir, "pp_${System.currentTimeMillis()}_${UUID.randomUUID()}.png")
+                    val copied = runCatching {
+                        appContext().contentResolver.openInputStream(uri)?.use { input ->
+                            java.io.FileOutputStream(tmp).use { out -> input.copyTo(out) }
+                        } != null
+                    }.getOrDefault(false)
+                    if (!copied) { tmp.delete(); return@mapNotNull null }
+                    val bmp = ImageProcessor.decodeSampled(tmp.absolutePath, 3600)
+                    tmp.delete()
+                    if (bmp != null) {
+                        ImageProcessor.savePng(bmp, dest)
+                        bmp.recycle()
+                        dest.absolutePath
+                    } else null
                 }
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
@@ -1511,26 +1526,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removePortraitBg(item: PassportPhotoItem, onReady: (String) -> Unit) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, busyMessage = "Removing background (${item.cutoutMode}) offline…") }
+            _state.update { it.copy(isBusy = true, busyMessage = "Refining cutout edges (${item.cutoutMode}) offline…") }
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    val src = ImageProcessor.decodeSampled(item.originalPath, 2200)
+                    // Decode FULL native resolution (up to 3200px) — never downscale before mask refinement!
+                    val src = ImageProcessor.decodeSampled(item.originalPath, 3200)
                         ?: error("Photo missing")
                     val mode = BgRemover.CutoutMode.fromId(item.cutoutMode)
-                    val cutout = BgRemover.removeBackgroundToTransparent(src, mode)
+                    val cutRes = BgRemover.removeBackgroundWithStats(src, mode)
                     src.recycle()
                     val dest = File(repo.cameraCacheDir, "cut_${item.id}_${System.currentTimeMillis()}.png")
-                    ImageProcessor.savePng(cutout, dest)
-                    cutout.recycle()
-                    dest.absolutePath
+                    ImageProcessor.savePng(cutRes.bitmap, dest)
+                    cutRes.bitmap.recycle()
+                    dest.absolutePath to cutRes.stats
                 }
             }
             _state.update { it.copy(isBusy = false, busyMessage = "") }
-            res.onSuccess { path ->
+            res.onSuccess { (path, st) ->
                 onReady(path)
-                toast("Background removed (${item.cutoutMode})!")
+                toast("Cutout refined (${st.inputW}×${st.inputH}, mask ${st.maskW}×${st.maskH})!")
             }.onFailure { err ->
                 toast("BG removal failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun upscalePassportPhoto(
+        item: PassportPhotoItem,
+        scale: Int,
+        sharpen: Boolean,
+        onReady: (newOrigPath: String, newCutoutPath: String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Upscaling portrait ${scale}× offline (0%)…") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = ImageProcessor.decodeSampled(item.originalPath, 2048) ?: error("Photo missing")
+                    val upOrig = com.dayscanner.app.engine.ImageUpscaler.upscale(src, scale = scale, restoreAndSharpen = sharpen) { p ->
+                        _state.update { it.copy(busyMessage = "Upscaling portrait ${scale}× offline (${(p * 100).toInt()}%)…") }
+                    }
+                    src.recycle()
+                    val origDest = File(repo.cameraCacheDir, "pp_up_${item.id}_${System.currentTimeMillis()}.png")
+                    ImageProcessor.savePng(upOrig, origDest)
+                    val outW = upOrig.width; val outH = upOrig.height
+                    upOrig.recycle()
+
+                    val newCut = if (item.useCutout && item.cutoutPath != null) {
+                        val cSrc = ImageProcessor.decodeSampled(item.cutoutPath, 2048)
+                        if (cSrc != null) {
+                            val upCut = com.dayscanner.app.engine.ImageUpscaler.upscale(cSrc, scale = scale, restoreAndSharpen = sharpen)
+                            cSrc.recycle()
+                            val cutDest = File(repo.cameraCacheDir, "cut_up_${item.id}_${System.currentTimeMillis()}.png")
+                            ImageProcessor.savePng(upCut, cutDest)
+                            upCut.recycle()
+                            cutDest.absolutePath
+                        } else null
+                    } else item.cutoutPath
+                    Triple(origDest.absolutePath, newCut, "${outW}×${outH}")
+                }
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            res.onSuccess { (origP, cutP, dim) ->
+                onReady(origP, cutP)
+                toast("Upscaled offline to $dim px!")
+            }.onFailure { err ->
+                toast("Upscale failed: ${err.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    fun saveAnnotatedPageBitmap(docId: String, pageId: String, bitmap: Bitmap) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyMessage = "Saving edited PDF page…") }
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val doc = getDocument(docId) ?: error("Document not found")
+                    val page = doc.pages.firstOrNull { it.id == pageId } ?: error("Page not found")
+                    val newProc = repo.newPageFile(docId, pageId, "proc_${System.currentTimeMillis()}")
+                    val newOrig = repo.newPageFile(docId, pageId, "orig_${System.currentTimeMillis()}")
+                    ImageProcessor.saveJpeg(bitmap, newProc, 96)
+                    ImageProcessor.saveJpeg(bitmap, newOrig, 96)
+                    bitmap.recycle()
+                    val updatedPages = doc.pages.map { p ->
+                        if (p.id == pageId) p.copy(originalPath = newOrig.absolutePath, processedPath = newProc.absolutePath) else p
+                    }
+                    val updatedDocs = _state.value.documents.map { d ->
+                        if (d.id == docId) d.copy(pages = updatedPages, updatedAt = System.currentTimeMillis()) else d
+                    }
+                    persistDocs(updatedDocs)
+                    true
+                }.getOrDefault(false)
+            }
+            _state.update { it.copy(isBusy = false, busyMessage = "") }
+            if (ok) {
+                toast("Saved page edits!")
+                navigate(AppRoute.DocDetail(docId))
+            } else {
+                toast("Failed to save edits")
             }
         }
     }
